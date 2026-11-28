@@ -1,4 +1,4 @@
-"""Official YOLO26 nano/medium convolutional backbones, without C2PSA/2D heads.
+"""Official YOLO26 convolutional backbones, without C2PSA or 2D heads.
 
 Ultralytics is an optional dependency. Only trusted official/local Ultralytics
 pickles may be supplied as pretrained weights; RayBEV checkpoints remain plain
@@ -20,6 +20,7 @@ WEIGHTS_SHA256 = '9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4f
 DEFAULT_WEIGHTS = Path(__file__).resolve().parents[1]/'weights/yolo26n.pt'
 VARIANTS = {
     'yolo26n': dict(scale='n', scaling=[.5,.25,1024], channels=(64,128,128,256)),
+    'yolo26s': dict(scale='s', scaling=[.5,.5,1024], channels=(128,256,256,512)),
     'yolo26m': dict(scale='m', scaling=[.5,1.,512], channels=(256,512,512,512)),
 }
 

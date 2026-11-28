@@ -1,0 +1,99 @@
+import math
+from pathlib import Path
+import pickle
+import sys
+
+import numpy as np
+import pytest
+import torch
+from torch.nn import functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+
+from prepare_near24_annotations import prepare_split
+from raybev.detection import make_targets
+from raybev.near24 import OUTPUT_CHANNELS, Near24Config, decode_near24, near24_loss
+from raybev.near24_lift import PackedLift, ReferenceLift
+from raybev.near24_metrics import evaluate_near24
+
+
+def test_prepare_radius_uses_baselink_and_preserves_track_alignment(tmp_path):
+    calibration = np.eye(4)
+    calibration[0, 3] = 5.
+    raw = np.array([[18., 0, 0, 2, 2, 2, 0], [19.5, 0, 0, 2, 2, 2, 0], [14., 18., 0, 2, 2, 2, 0]])
+    for split, ids in [('train', [12, 13]), ('val', [12])]:
+        path = tmp_path / f'{split}.pkl'
+        frame = dict(token=split, metainfo=dict(temporal_split=split, sequence_id='seq'),
+                     annos=dict(gt_boxes=raw, gt_names=np.array(['car', 'bus', 'van']),
+                                gt_ids=np.array([12, 13, 14]), gt_mesh=np.array(['a', 'b', 'c'])))
+        path.write_bytes(pickle.dumps({'data_list': [frame]}))
+        derived, report, tokens = prepare_split(path, split, calibration, 'source calibration hash')
+        assert tokens == {split}
+        targets = derived['data_list'][0]['annos']
+        assert targets['gt_ids'].tolist() == ids
+        assert targets['gt_mesh'].tolist() == ['a', 'b'][:len(ids)]
+        np.testing.assert_array_equal(targets['gt_boxes'], raw[:len(ids)])
+        assert report['classes']['bus']['center_outside_square'] == 1
+        if split == 'train':
+            assert targets['gt_ignore'].tolist() == [False, True]
+        else:
+            assert 'gt_ignore' not in targets
+
+
+@pytest.mark.parametrize('resolution', [.20, .25])
+def test_targets_and_decoded_heading_respect_range(resolution):
+    cfg = Near24Config(bev_resolution=resolution).validate()
+    h, w = cfg.bev_height, cfg.bev_width
+    labels = torch.tensor([[0., 0., 0., 4., 2., 2., math.pi, 0.],
+                           [20., 20., 0., 4., 2., 2., 0., 0.]])
+    targets = make_targets([labels], cfg, return_class_ids=True)
+    assert targets[2].sum() == 1
+    assert not targets[4][0, 0, 0, 0]
+    raw = {name: torch.zeros(1, c, h, w) for name, c in OUTPUT_CHANNELS.items()}
+    raw['obj'].fill_(-30.)
+    for row, column in ((0, 0), (h//2, w//2)):
+        raw['cls'][0, 0, row, column] = 5.
+        raw['obj'][0, 0, row, column] = 12.
+        raw['axis'][0, 1, row, column] = 1.
+        raw['front'][0, 1, row, column] = -1.
+    outputs = tuple(value.requires_grad_() for value in raw.values())
+    boxes = decode_near24(outputs, cfg)[0]
+    assert boxes.shape == (1, 10)
+    assert abs(float(boxes[0, 6])) == pytest.approx(math.pi)
+    assert boxes[0, 9] > .7
+    loss, _ = near24_loss(outputs, targets, cfg)
+    loss.backward()
+    assert torch.isfinite(loss) and all(output.grad is not None for output in outputs)
+
+
+def test_full_resolution_packed_lift_matches_reference():
+    cfg = Near24Config()
+    calibration = ROOT / 'configs/canonical_fisheye_800x640.json'
+    features = torch.randn(1, 4, 32, 80, 100, generator=torch.Generator().manual_seed(24))
+    source = ReferenceLift(cfg, calibration)
+    packed = PackedLift(cfg, calibration)
+    with torch.inference_mode():
+        actual = packed(list(features.unbind(1)))
+        assert tuple(actual.shape) == (1, 103, 240, 240)
+        torch.testing.assert_close(actual, source(features), atol=1.e-5, rtol=1.e-5)
+
+
+def test_pooling_rewrite_including_negative_padded_edges():
+    values = -torch.rand(1, 2, 7, 9)
+    smaller = F.max_pool2d(F.max_pool2d(values, 3, 1, 1), 3, 1, 1)
+    torch.testing.assert_close(smaller, F.max_pool2d(values, 5, 1, 2), atol=0, rtol=0)
+
+
+def test_near24_metrics_keep_localization_classification_and_flips_separate():
+    truth = np.array([[21., 0, 0, 4, 2, 2, 0, 3], [5., 0, 0, 4, 2, 2, 0, 0]])
+    predictions = np.column_stack((truth.copy(), [.9, .8], [.8, .9]))
+    predictions[0, 7] = 4
+    predictions[1, 6] = math.pi
+    report = evaluate_near24([predictions], [truth], [[('a', '1'), ('a', '2')]])
+    scores = report['center24']
+    assert scores['geometry_matched_confusion']['counts_gt_rows_prediction_columns'][3][4] == 1
+    assert scores['detection']['class_results']['car']['AP_by_distance']['0.25'] == pytest.approx(1.)
+    assert scores['joint']['classes']['car']['heading_flip_rate'] == 1.
+    assert scores['joint']['classes']['car']['joint_F1'] == 0.
+    assert report['20_to_24m']['joint']['classes']['truck']['distinct_tracks'] == 1

@@ -157,16 +157,40 @@ def photometric_augment(images):
 
 class RosaCombinedDataset(Dataset):
     def __init__(self,root,ann_file,box_frame=DEFAULT_BOX_FRAME,calibration=None,z_reference='center',
-                 strict_size=True,expected_size=(800,640),cfg=None,augment=False,native_image_sizes=None):
+                 strict_size=True,expected_size=(800,640),cfg=None,augment=False,native_image_sizes=None,
+                 canonical_calibration=None):
         self.root=Path(root).resolve()
         self.annotation_path=self.root/ann_file if not Path(ann_file).is_absolute() else Path(ann_file)
         self.annotation=load_annotations(self.annotation_path)
         self.rows=self.annotation['data_list']
+        prepared=self.annotation.get('near24_annotations')
+        if prepared:
+            digest=hashlib.sha256(Path(calibration or DEFAULT_CALIBRATION).read_bytes()).hexdigest()
+            if prepared['source_calibration_sha256']!=digest or box_frame.upper()!='CLIDAR' or z_reference!='center':
+                raise ValueError('The prepared 24 m labels require their original CLIDAR-to-BASELINK calibration')
         self.box_frame=box_frame.upper()
         self.z_reference=z_reference
         self.T_base_clidar=read_T_base_clidar(calibration) if self.box_frame=='CLIDAR' else None
         self.strict_size=strict_size;self.expected_size=expected_size
         self.native_image_sizes=native_image_sizes
+        self.canonical_maps={}
+        if canonical_calibration is not None:
+            from .canonical_warp import build_fisheye_maps
+            from .geometry import load_cameras, resized_camera_intrinsics
+            source=load_cameras(calibration)
+            canonical=load_cameras(canonical_calibration)
+            if any((camera.width,camera.height)!=tuple(expected_size) for camera in canonical):
+                raise ValueError('Canonical calibration dimensions must match model input size')
+            self.native_image_sizes={camera.name:(camera.width,camera.height) for camera in source}
+            self.canonical_maps=build_fisheye_maps(calibration,canonical_calibration)
+            for src,dst in zip(source,canonical):
+                resized=resized_camera_intrinsics(src.intrinsic,src.width,src.height,*expected_size)
+                if (np.allclose(resized,dst.intrinsic,rtol=0,atol=1.e-10)
+                        and np.allclose(src.distortion,dst.distortion,rtol=0,atol=1.e-12)
+                        and np.allclose(src.T_base_cam,dst.T_base_cam,rtol=0,atol=1.e-12)):
+                    # Keep the antialiased resize used by the original rig.
+                    del self.canonical_maps[src.name]
+        self.requires_native_images=canonical_calibration is not None
         self.augment=augment
         self.cfg=cfg
         self.range_filtered_boxes=0
@@ -197,15 +221,21 @@ class RosaCombinedDataset(Dataset):
             path=self.root/rel
             with Image.open(path) as im:
                 im=im.convert('RGB')
+                if self.requires_native_images and im.size!=tuple(self.native_image_sizes[cam]):
+                    raise ValueError(f'Canonical warp requires native image size {self.native_image_sizes[cam]}: {path}')
                 if self.native_image_sizes is not None and im.size not in (self.expected_size,tuple(self.native_image_sizes[cam])):
                     raise ValueError(f'Image size differs from calibrated native/network size: {im.size}: {path}')
-                if im.size!=self.expected_size:
-                    if self.strict_size:
+                if im.size!=self.expected_size and cam not in self.canonical_maps:
+                    if self.strict_size and not self.requires_native_images:
                         raise ValueError(f'Expected pre-resized {self.expected_size} image, got {im.size}: {path}')
                     if self.native_image_sizes is None and (im.width*self.expected_size[1]) != (im.height*self.expected_size[0]):
                         raise ValueError(f'Nonmatching aspect ratio of {im.size} for {path}; prepare images first')
                     im=resize_camera_image(im,*self.expected_size)
                 array=np.asarray(im,dtype=np.uint8)
+            if cam in self.canonical_maps:
+                import cv2
+                map_x,map_y=self.canonical_maps[cam]
+                array=cv2.remap(array,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)
             image_list.append(torch.from_numpy(array.copy()).permute(2,0,1).float()/255.)
         images=torch.stack(image_list)
         if self.augment:

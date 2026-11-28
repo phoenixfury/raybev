@@ -20,8 +20,12 @@ def metric_to_cell(x, y, cfg: ModelConfig):
 
 def in_bev_range(boxes, cfg):
     """Same center bounds for training, validation, and decoded predictions."""
-    return ((boxes[:,0] >= cfg.bev_x_min) & (boxes[:,0] < cfg.bev_x_max) &
-            (boxes[:,1] >= cfg.bev_y_min) & (boxes[:,1] < cfg.bev_y_max))
+    x,y=boxes[:,0],boxes[:,1]
+    keep=(x >= cfg.bev_x_min) & (x < cfg.bev_x_max) & (y >= cfg.bev_y_min) & (y < cfg.bev_y_max)
+    radius=getattr(cfg,'center_radius_m',None)
+    if radius is not None:
+        keep=keep & (x*x+y*y <= radius*radius)
+    return keep
 
 
 def heading_targets(yaw,cfg):
@@ -184,6 +188,12 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
     heat = torch.zeros((b,cfg.num_classes,h,w),dtype=torch.float32)
     valid_background=torch.ones((b,1,h,w),dtype=torch.bool)
     has_ignored=False
+    center_radius=getattr(cfg,'center_radius_m',None)
+    if center_radius is not None:
+        resolution=cfg.bev_resolution
+        x=((cfg.bev_x_max-(torch.arange(h)+.5)*resolution).abs()-resolution/2).clamp_min(0)
+        y=((cfg.bev_y_max-(torch.arange(w)+.5)*resolution).abs()-resolution/2).clamp_min(0)
+        valid_background &= x[:,None].square()+y[None,:].square() <= center_radius**2
     regression = torch.zeros((b,8,h,w),dtype=torch.float32)
     mask = torch.zeros((b,1,h,w),dtype=torch.bool)
     owners = torch.full((b,1,h,w),-1,dtype=torch.long) if return_class_ids else None
@@ -217,7 +227,8 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
             k=int(cls)
             if (not 0 <= k < cfg.num_classes or min(l,width,height) <= 0 or
                     not cfg.bev_x_min <= x < cfg.bev_x_max or
-                    not cfg.bev_y_min <= y < cfg.bev_y_max):
+                    not cfg.bev_y_min <= y < cfg.bev_y_max or
+                    (center_radius is not None and x*x+y*y>center_radius**2)):
                 continue
             r,c = metric_to_cell(x,y,cfg)
             i,j = min(h-1,math.floor(r+.5)),min(w-1,math.floor(c+.5))
@@ -240,10 +251,13 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
                 math.sin(yaw),math.cos(yaw)],dtype=torch.float32)
     targets=(heat.to(device),regression.to(device),mask.to(device))
     if return_class_ids:targets=targets+(owners.to(device),)
-    return targets+(valid_background.to(device),) if has_ignored else targets
+    if center_radius is not None and not return_class_ids:
+        raise ValueError('A center radius requires return_class_ids=True for the background mask')
+    return targets+(valid_background.to(device),) if has_ignored or center_radius is not None else targets
 
 
-def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None):
+def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
+                   xy_loss_beta_m=None, vehicle_rank_loss=None):
     cfg = ModelConfig() if cfg is None else cfg
     heat_logits, reg_pred = (v.float() for v in output[:2])
     heat_target, reg_target, reg_mask = targets[:3]
@@ -302,7 +316,12 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
             bin_target,residual_target=heading_targets(yaw,cfg)
             truth=torch.cat((truth[:,:6],residual_target),dim=1)
             heading_loss=(F.cross_entropy(heading_logits,bin_target,reduction='none')*object_weights).sum()/count
-    weighted=F.smooth_l1_loss(regression_prediction,truth,reduction='none')*pred.new_tensor(cfg.regression_weights)
+    regression_error=F.smooth_l1_loss(regression_prediction,truth,reduction='none')
+    if xy_loss_beta_m is not None:
+        xy_error_m=F.smooth_l1_loss(pred[:,:2]*cfg.bev_resolution,truth[:,:2]*cfg.bev_resolution,
+                                    beta=xy_loss_beta_m,reduction='none')
+        regression_error=torch.cat((xy_error_m,regression_error[:,2:]),dim=1)
+    weighted=regression_error*pred.new_tensor(cfg.regression_weights)
     # Use one unweighted object normalizer (fixed TRAIN mean in recipe 4.1):
     # a Bus retains 4x gradient, rather than cancelling its weight below.
     yaw_penalty=((norm[:,0]-1).square()*object_weights).sum()/count
@@ -321,7 +340,10 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
     foreground_weights=center_logits.new_tensor(cfg.class_positive_weights)[class_ids] if decoupled else object_weights
     center_loss=(F.cross_entropy(center_logits,class_ids,reduction='none',
                                label_smoothing=cfg.foreground_label_smoothing)*foreground_weights*unique_center).sum()/count
-    heavy_loss=heavy_vehicle_classification(center_logits,class_ids,object_weights*unique_center,count)
+    if vehicle_rank_loss is None:
+        heavy_loss=heavy_vehicle_classification(center_logits,class_ids,object_weights*unique_center,count)
+    else:
+        heavy_loss=vehicle_rank_loss(center_logits[unique_center],class_ids[unique_center],count)
     classification=heat_loss+cfg.center_classification_weight*center_loss+cfg.heavy_classification_weight*heavy_loss
     return heat_weight*classification + regression_weight*reg_loss+cfg.quality_loss_weight*quality_loss+cfg.heading_loss_weight*heading_loss, {
         'heatmap': classification.detach(), 'regression': reg_loss.detach(),
@@ -361,6 +383,13 @@ def detection_scores(output,cfg: ModelConfig):
     if cfg.heading_bins:
         if len(output)<4:raise ValueError('Binned-heading config requires heading logits')
         valid=valid&torch.isfinite(output[3]).all(dim=1,keepdim=True)
+    radius=getattr(cfg,'center_radius_m',None)
+    if radius is not None:
+        h,w=reg.shape[-2:]
+        x=cfg.bev_x_max-(torch.arange(h,device=reg.device)[:,None]+.5+reg[:,0].float())*cfg.bev_resolution
+        y=cfg.bev_y_max-(torch.arange(w,device=reg.device)[None,:]+.5+reg[:,1].float())*cfg.bev_resolution
+        valid=valid & ((x.square()+y.square()<=radius**2) & (x<cfg.bev_x_max) &
+                       (x>=cfg.bev_x_min) & (y<cfg.bev_y_max) & (y>=cfg.bev_y_min))[:,None]
     score=torch.where(valid,score,torch.zeros_like(score))
     if cfg.single_label:
         winner=score.argmax(dim=1,keepdim=True)
@@ -372,11 +401,12 @@ def detection_scores(output,cfg: ModelConfig):
 
 @torch.no_grad()
 def decode_detections(output, cfg: ModelConfig, score_threshold=0.30, topk=300,
-                      apply_nms=True,per_class_topk=None):
+                      apply_nms=True,per_class_topk=None,return_heading_confidence=False):
     """Return [N,9] x,y,z,l,w,h,yaw,class_id,score per frame.
 
     Peak scores use the checkpoint's fusion rule, then class-aware rotated NMS.
     NMS stays on the host (Arm/C7x), outside the TIDL learned graphs.
+    Optionally append the facing confidence (including axis strength for unit-vector heads).
     """
     if not 0 <= score_threshold <= 1 or topk<1:
         raise ValueError('score_threshold must be in [0,1] and topk must be positive')
@@ -406,10 +436,15 @@ def decode_detections(output, cfg: ModelConfig, score_threshold=0.30, topk=300,
         z=pred[:,2]
         sizes=decode_sizes(pred[:,3:6],class_ids,cfg)
         bins=output[3][bi,:,rows,cols].T.float() if cfg.heading_bins else None
-        yaw,_=decode_heading(pred[:,6:8],bins,cfg)
+        yaw,heading_confidence=decode_heading(pred[:,6:8],bins,cfg)
         detection=torch.cat([x[:,None],y[:,None],z[:,None],sizes,
                              yaw[:,None],class_ids.to(pred.dtype)[:,None],
                              scores[:,None]],dim=1)
+        if return_heading_confidence:
+            if cfg.heading_encoding=='axis_direction' and cfg.heading_bins and cfg.facing_loss=='unit_vector':
+                axis_strength=torch.linalg.vector_norm(pred[:,6:8],dim=1).clamp(0,1)
+                heading_confidence=(2*heading_confidence-1)*axis_strength
+            detection=torch.cat((detection,heading_confidence[:,None]),dim=1)
         finite=torch.isfinite(detection).all(dim=1)
         detection=detection[finite & in_bev_range(detection,cfg)]
         if apply_nms and len(detection):

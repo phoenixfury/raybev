@@ -100,7 +100,7 @@ def heading_diagnostics(predictions,ground_truth,sequences=None,score_thresholds
     return result
 
 
-def evaluate_detections(predictions,ground_truth,score_threshold=.3):
+def evaluate_detections(predictions,ground_truth,score_threshold=.3,*,extra_distances=()):
     """predictions: list [M,9] (xyz,lwh,yaw,class,score), GT [N,8].
 
     Returns per-class AP, mean AP over nonempty GT classes and diagnostics.
@@ -134,11 +134,11 @@ def evaluate_detections(predictions,ground_truth,score_threshold=.3):
             continue
         active.append(name)
         thresholds={};pairs2=[]
-        for dist in DISTANCES:
+        for dist in sorted(set(DISTANCES).union(extra_distances)):
             tp,fp,pairs=_match_class(pr,g,dist)
             thresholds[str(dist)]=_ap_from_flags(tp,fp,n)
             if dist==2.0:pairs2=pairs
-        ap=float(np.mean(list(thresholds.values())));all_aps.append(ap)
+        ap=float(np.mean([thresholds[str(dist)] for dist in DISTANCES]));all_aps.append(ap)
         # Fixed-score operational precision/recall at 2 m; threshold used for counts.
         pr_threshold=[r for r in pr if r[2]>=score_threshold]
         tps,fps_flags,_=_match_class(pr_threshold,g,2.0)

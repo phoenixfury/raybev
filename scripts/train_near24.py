@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Train RayBEV Lite near24 from reviewed ROSA labels with optional single-node DDP."""
+
+import argparse
+from dataclasses import asdict
+from datetime import timedelta
+from itertools import islice
+import json
+import math
+import os
+from pathlib import Path
+import random
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
+
+from raybev.canonical_warp import CANONICAL_WARP_VERSION
+from raybev.config import CLASSES
+from raybev.detection import make_targets
+from raybev.near24 import (ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Config, Near24Network,
+                           decode_near24, near24_loss)
+from raybev.near24_lift import rotate_boxes
+from raybev.near24_metrics import evaluate_near24, footprint_boundary, selection_key, track_keys
+from raybev.rosa_dataset import RosaCombinedDataset, collate_samples
+from raybev.sparse_training import TrackBalancedSampler
+from raybev.training import fit_training_config
+from raybev.yolo26 import sha256
+from train_combined_rosa_ddp import (ExactEvalSampler, Progress, create_grad_scaler, cuda_autocast,
+                                     save_checkpoint)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('root', 'train-ann', 'val-ann', 'source-calibration', 'canonical-calibration', 'out'):
+        parser.add_argument('--' + name, required=True, type=Path)
+    parser.add_argument('--backbone', choices=BACKBONES, default='yolox_tiny')
+    parser.add_argument('--resolution', type=float, choices=(.20, .25), default=.20)
+    initialization = parser.add_mutually_exclusive_group(required=True)
+    initialization.add_argument('--backbone-weights', type=Path)
+    initialization.add_argument('--resume', type=Path, help='Resume from last.pt in the same run directory')
+    initialization.add_argument('--random-init', action='store_true', help='Explicit ablation or CPU smoke')
+    parser.add_argument('--epochs', type=int, default=20)
+    parser.add_argument('--batch-size', type=int, default=2, help='Batch per GPU')
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--lr', type=float, default=2.e-4)
+    parser.add_argument('--encoder-lr-mult', type=float, default=.1)
+    parser.add_argument('--rotation-probability', type=float, default=.5)
+    parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
+    parser.add_argument('--camera-dropout', type=float, default=.05)
+    parser.add_argument('--seed', type=int, default=3407)
+    parser.add_argument('--amp', action='store_true')
+    parser.add_argument('--allow-cpu', action='store_true')
+    parser.add_argument('--max-train-batches', type=int, help='Smoke only')
+    parser.add_argument('--max-val-batches', type=int, help='Smoke only')
+    parser.add_argument('--progress', choices=('auto', 'always', 'off'), default='auto')
+    args = parser.parse_args()
+    if min(args.epochs, args.batch_size) < 1 or args.workers < 0 or min(args.lr, args.encoder_lr_mult) <= 0:
+        parser.error('Invalid training settings')
+    if (not 0 <= args.rotation_probability <= 1 or not 0 <= args.camera_dropout <= 1 or
+            not math.isfinite(args.feature_jitter_pixels) or args.feature_jitter_pixels < 0):
+        parser.error('Invalid augmentation settings')
+    if any(limit is not None and limit < 1 for limit in (args.max_train_batches, args.max_val_batches)):
+        parser.error('Smoke limits must be positive')
+    if args.resume is not None:
+        if args.resume.resolve() != (args.out / 'last.pt').resolve():
+            parser.error('--resume must point to last.pt under --out')
+    elif args.out.exists():
+        parser.error(f'Choose a new output directory: {args.out}')
+    return args
+
+
+def build_datasets(args, cfg):
+    options = dict(root=args.root, calibration=args.source_calibration, canonical_calibration=args.canonical_calibration,
+                   cfg=cfg, expected_size=(cfg.image_width, cfg.image_height), strict_size=False)
+    train_ann = args.train_ann.resolve() if args.train_ann.is_file() else args.train_ann
+    val_ann = args.val_ann.resolve() if args.val_ann.is_file() else args.val_ann
+    train = RosaCombinedDataset(ann_file=train_ann, augment=True, **options)
+    val = RosaCombinedDataset(ann_file=val_ann, **options)
+    tokens = {}
+    for split, dataset in (('train', train), ('val', val)):
+        tokens[split] = [str(row['token']) for row in dataset.rows]
+        if (not tokens[split] or len(set(tokens[split])) != len(dataset) or
+                any(row['metainfo'].get('temporal_split') != split for row in dataset.rows)):
+            raise ValueError(f'Require unique frame tokens and the declared {split} split')
+    if set(tokens['train']).intersection(tokens['val']):
+        raise ValueError('TRAIN and VAL frame tokens overlap')
+    return train, val, tokens['val']
+
+
+def setup_distributed(allow_cpu):
+    rank, world, local = (int(os.environ.get(name, fallback)) for name, fallback in
+                          (('RANK', '0'), ('WORLD_SIZE', '1'), ('LOCAL_RANK', '0')))
+    if torch.cuda.is_available():
+        if local >= torch.cuda.device_count():
+            raise RuntimeError(f'Rank {local} exceeds visible CUDA devices. Set NPROC_PER_NODE to match.')
+        torch.cuda.set_device(local)
+        device = torch.device('cuda', local)
+    elif allow_cpu:
+        device = torch.device('cpu')
+    else:
+        raise RuntimeError('CUDA unavailable. Use --allow-cpu for a CPU smoke run.')
+    if world > 1:
+        backend = 'nccl' if device.type == 'cuda' else 'gloo'
+        dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
+    return rank, world, local, device
+
+
+def configure_tensor_sharing(_worker=None):
+    torch.multiprocessing.set_sharing_strategy('file_system')
+
+
+def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary):
+    model.train(training)
+    limit = args.max_train_batches if training else args.max_val_batches
+    component_names = ('objectness', 'center_classification', 'heavy_classification',
+                       'regression', 'quality', 'heading_axis', 'heading_bin')
+    totals = torch.zeros(4 + len(component_names), device=device, dtype=torch.float64)
+    predictions = []
+    phase = 'near24 train' if training else 'near24 validation'
+    progress = Progress(phase, epoch, args.epochs, min(len(loader), limit or len(loader)),
+                        args.progress, 50) if primary else None
+    for images, boxes, tokens in islice(loader, limit):
+        rotation = 0
+        if training and random.random() < args.rotation_probability:
+            rotation = random.choice(ROTATION_ANGLES)
+            boxes = [rotate_boxes(box, rotation) for box in boxes]
+        images = images.to(device, non_blocking=True)
+        targets = make_targets(boxes, cfg, device, return_class_ids=True)
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+        with torch.set_grad_enabled(training):
+            with cuda_autocast(training and args.amp and device.type == 'cuda'):
+                outputs = (wrapped(images, rotation, args.feature_jitter_pixels, args.camera_dropout)
+                           if training else model(images))
+            loss, parts = near24_loss(outputs, targets, cfg)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f'Nonfinite {phase} loss')
+        if training:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
+            scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            totals[2 + int(scaler.get_scale() < scale)] += 1
+        else:
+            decoded = decode_near24(tuple(t.cpu() for t in outputs), cfg)
+            predictions.extend((token, boxes.numpy()) for token, boxes in zip(tokens, decoded))
+        count = len(images)
+        totals[0] += loss.detach().double() * count
+        totals[1] += count
+        for index, name in enumerate(component_names, 4):
+            totals[index] += parts[name].double() * count
+        if progress:
+            progress.update(count, dict(loss=f'{float(loss.detach()):.3f}'))
+    if progress:
+        progress.close()
+    if dist.is_initialized():
+        dist.all_reduce(totals)
+    loss_sum, frames, steps, skipped, *components = totals.cpu().tolist()
+    averages = {name: value / max(frames, 1) for name, value in zip(component_names, components)}
+    return dict(loss=loss_sum / max(frames, 1), frames=int(frames), steps=int(steps),
+                skipped_amp_steps=int(skipped), components=averages), predictions
+
+
+def train(args, rank, world, local, device):
+    primary = rank == 0
+    configure_tensor_sharing()
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    torch.manual_seed(args.seed)
+    cfg = Near24Config(backbone=args.backbone, bev_resolution=args.resolution).validate()
+    dataset_train, dataset_val, val_tokens = build_datasets(args, cfg)
+    cfg = fit_training_config(cfg, dataset_train.boxes)
+    provenance = dict(
+        source_calibration_sha256=sha256(args.source_calibration),
+        canonical_calibration_sha256=sha256(args.canonical_calibration),
+        train_annotations_sha256=sha256(dataset_train.annotation_path),
+        val_annotations_sha256=sha256(dataset_val.annotation_path),
+        canonical_warp=CANONICAL_WARP_VERSION,
+    )
+    partial = args.max_train_batches is not None or args.max_val_batches is not None
+    schedule = {key: getattr(args, key) for key in (
+        'epochs', 'batch_size', 'lr', 'encoder_lr_mult', 'rotation_probability', 'feature_jitter_pixels',
+        'camera_dropout', 'seed', 'amp', 'workers', 'max_train_batches', 'max_val_batches')}
+    schedule.update(world_size=world)
+    resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
+    if resumed is not None:
+        if (resumed['architecture'] != ARCHITECTURE or resumed['config'] != asdict(cfg) or
+                resumed['provenance'] != provenance or resumed['schedule'] != schedule):
+            raise ValueError('Resume requires the same model, data, calibration, and training schedule')
+        initialization = resumed['initialization']
+    else:
+        initialization = (dict(file=args.backbone_weights.name, sha256=sha256(args.backbone_weights))
+                          if args.backbone_weights else dict(random_explicit=True))
+    model = Near24Network(cfg, args.canonical_calibration, args.backbone_weights,
+                          train_rotations=bool(args.rotation_probability)).to(device)
+    if resumed is not None:
+        model.load_state_dict(resumed['model'], strict=True)
+    wrapped = (DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None,
+                                       broadcast_buffers=False) if world > 1 else model)
+    optimizer = torch.optim.AdamW([
+        dict(params=model.image_encoder.parameters(), lr=args.lr * args.encoder_lr_mult),
+        dict(params=model.head.parameters(), lr=args.lr),
+    ], weight_decay=.01)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * .005)
+    scaler = create_grad_scaler(args.amp and device.type == 'cuda')
+    first, best, history = 1, (-1., -1.), []
+    if resumed is not None:
+        optimizer.load_state_dict(resumed['optimizer'])
+        scheduler.load_state_dict(resumed['scheduler'])
+        scaler.load_state_dict(resumed['scaler'])
+        first, best, history = resumed['epoch'] + 1, tuple(resumed['best']), resumed['history']
+        del resumed
+    sampler = TrackBalancedSampler(dataset_train, seed=args.seed, rank=rank, world_size=world)
+    train_generator = torch.Generator()
+    options = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_samples,
+                   pin_memory=device.type == 'cuda', worker_init_fn=configure_tensor_sharing)
+    if args.workers:
+        options['prefetch_factor'] = 1
+    train_loader = DataLoader(dataset_train, sampler=sampler, generator=train_generator, **options)
+    val_loader = DataLoader(dataset_val, sampler=ExactEvalSampler(dataset_val, rank, world), **options)
+    base = dict(architecture=ARCHITECTURE, classes=CLASSES, config=asdict(cfg),
+                provenance=provenance, initialization=initialization, schedule=schedule,
+                partial_smoke_only=partial)
+    if primary and not args.resume:
+        args.out.mkdir(parents=True)
+        for label in ('source', 'canonical'):
+            source = getattr(args, label + '_calibration')
+            (args.out / f'{label}_calibration.json').write_bytes(source.read_bytes())
+        (args.out / 'recipe.json').write_text(json.dumps(base, indent=2) + '\n')
+        boundary = footprint_boundary(dataset_val)
+        (args.out / 'val_footprint_boundary.json').write_text(json.dumps(boundary, indent=2) + '\n')
+    if primary:
+        training_keys = {key for frame in track_keys(dataset_train) for key in frame if key is not None}
+        validation_keys = track_keys(dataset_val)
+        print(f'{cfg.backbone}, {cfg.bev_height}x{cfg.bev_width}, ±24 m, ranks={world}, '
+              f'batch/rank={args.batch_size}, TRAIN={len(dataset_train)}, VAL={len(dataset_val)}', flush=True)
+    for epoch in range(first, args.epochs + 1):
+        seed = args.seed + epoch * world + rank
+        torch.manual_seed(seed)
+        random.seed(seed)
+        train_generator.manual_seed(seed)
+        sampler.set_epoch(epoch - 1)
+        train_stats, _ = epoch_batches(model, wrapped, train_loader, cfg, optimizer, scaler,
+                                       device, args, True, epoch, primary)
+        if train_stats['steps'] == 0:
+            raise FloatingPointError('No optimizer updates this epoch')
+        val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,
+                                           device, args, False, epoch, primary)
+        if world > 1:
+            gathered = [None] * world if primary else None
+            dist.gather_object(records, gathered, dst=0)
+        else:
+            gathered = [records]
+        scheduler.step()
+        if not primary:
+            continue
+        merged = {token: boxes for shard in gathered for token, boxes in shard}
+        if (len(merged) != sum(map(len, gathered)) or
+                (args.max_val_batches is None and set(merged) != set(val_tokens))):
+            raise RuntimeError('Duplicate or incomplete validation predictions')
+        indices = [i for i, token in enumerate(val_tokens) if token in merged]
+        report = evaluate_near24([merged[val_tokens[i]] for i in indices],
+                                 [dataset_val.boxes[i].numpy() for i in indices],
+                                 [validation_keys[i] for i in indices], training_keys)
+        key = selection_key(report)
+        row = dict(epoch=epoch, train=train_stats, validation=val_stats, selection=key, metrics=report)
+        history.append(row)
+        state = dict(base, epoch=epoch, model=model.state_dict(), validation=report)
+        improved = key > best
+        if improved:
+            best = key
+        save_checkpoint(args.out / 'last.pt', dict(state, optimizer=optimizer.state_dict(),
+                        scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), best=best, history=history))
+        if improved and not partial:
+            save_checkpoint(args.out / 'best_reliable.pt', state)
+        temp = args.out / 'history.jsonl.tmp'
+        temp.write_text(''.join(json.dumps(item, allow_nan=False) + '\n' for item in history))
+        temp.replace(args.out / 'history.jsonl')
+        print(f'epoch {epoch}/{args.epochs} train={train_stats["loss"]:.4f} val={val_stats["loss"]:.4f} '
+              f'joint={key[0]:.4f} tight_AP={key[1]:.4f}', flush=True)
+
+
+def main():
+    args = parse_args()
+    rank, world, local, device = setup_distributed(args.allow_cpu)
+    try:
+        train(args, rank, world, local, device)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == '__main__':
+    main()

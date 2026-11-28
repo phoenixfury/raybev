@@ -1,5 +1,7 @@
 # RayBEV-Lite v2 — 800×640 input, ±48 m BEV at 0.25 m, six classes
 
+**24 m dense detector and SDK 9.1 training workflow** · [NEAR24.md](NEAR24.md)
+
 **V6.1 heading/localization and ROSA-style heavy-class changes:
 [TASK_V6_1_REFINEMENT.md](TASK_V6_1_REFINEMENT.md).**
 Retains YOLO26n/Q100/L4/C64; adds raw-axis supervision, final metric center
