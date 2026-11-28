@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import random
 import sys
+from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -31,6 +32,7 @@ from raybev.rosa_dataset import RosaCombinedDataset, collate_samples
 from raybev.sparse_training import TrackBalancedSampler
 from raybev.training import fit_training_config
 from raybev.yolo26 import sha256
+from report_near24 import duration, write_report
 from train_combined_rosa_ddp import (ExactEvalSampler, Progress, create_grad_scaler, cuda_autocast,
                                      save_checkpoint)
 
@@ -115,7 +117,9 @@ def configure_tensor_sharing(_worker=None):
     torch.multiprocessing.set_sharing_strategy('file_system')
 
 
-def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary):
+def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary,
+                  history, train_seconds=None):
+    started = monotonic()
     model.train(training)
     limit = args.max_train_batches if training else args.max_val_batches
     component_names = ('objectness', 'center_classification', 'heavy_classification',
@@ -125,7 +129,11 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
     phase = 'near24 train' if training else 'near24 validation'
     progress = Progress(phase, epoch, args.epochs, min(len(loader), limit or len(loader)),
                         args.progress, 50) if primary else None
-    for images, boxes, tokens in islice(loader, limit):
+    batches = min(len(loader), limit or len(loader))
+    prior_val = [row['validation']['seconds'] for row in history[-3:] if 'seconds' in row['validation']]
+    val_estimate = sum(prior_val) / len(prior_val) if prior_val else None
+    last_report = started
+    for batch_number, (images, boxes, tokens) in enumerate(islice(loader, limit), 1):
         rotation = 0
         if training and random.random() < args.rotation_probability:
             rotation = random.choice(ROTATION_ANGLES)
@@ -158,14 +166,41 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
         for index, name in enumerate(component_names, 4):
             totals[index] += parts[name].double() * count
         if progress:
-            progress.update(count, dict(loss=f'{float(loss.detach()):.3f}'))
+            now = monotonic()
+            per_batch = (now - started) / batch_number
+            phase_left = per_batch * (batches - batch_number)
+            if training:
+                epoch_time = per_batch * batches + val_estimate if val_estimate is not None else None
+                remaining = phase_left + val_estimate if val_estimate is not None else None
+            else:
+                epoch_time = train_seconds + per_batch * batches
+                remaining = phase_left
+            if remaining is not None:
+                remaining += (args.epochs - epoch) * epoch_time
+            peak = (f'{torch.cuda.max_memory_allocated(device)/2**30:.2f} GiB rank 0'
+                    if device.type == 'cuda' else None)
+            stats = {'loss': f'{float(loss.detach()):.3f}', 'run_ETA': duration(remaining)}
+            if peak:
+                stats['GPU_peak'] = peak
+            progress.update(count, stats)
+            if batch_number == 1 or now - last_report >= 20:
+                status = (f'Epoch {epoch}/{args.epochs} · {phase} · batch {batch_number}/{batches} · '
+                          f'phase ETA {duration(phase_left)} · remaining training {duration(remaining)}')
+                if peak:
+                    status += f' · GPU peak {peak}'
+                write_report(args.out, history, live=status)
+                last_report = now
     if progress:
         progress.close()
     if dist.is_initialized():
         dist.all_reduce(totals)
     loss_sum, frames, steps, skipped, *components = totals.cpu().tolist()
     averages = {name: value / max(frames, 1) for name, value in zip(component_names, components)}
-    return dict(loss=loss_sum / max(frames, 1), frames=int(frames), steps=int(steps),
+    elapsed = monotonic() - started
+    return dict(seconds=elapsed, frames_per_second=frames/max(elapsed, 1.e-6),
+                rank0_peak_gpu_gib=(torch.cuda.max_memory_allocated(device)/2**30
+                                    if primary and device.type == 'cuda' else None),
+                loss=loss_sum / max(frames, 1), frames=int(frames), steps=int(steps),
                 skipped_amp_steps=int(skipped), components=averages), predictions
 
 
@@ -242,17 +277,19 @@ def train(args, rank, world, local, device):
         print(f'{cfg.backbone}, {cfg.bev_height}x{cfg.bev_width}, ±24 m, ranks={world}, '
               f'batch/rank={args.batch_size}, TRAIN={len(dataset_train)}, VAL={len(dataset_val)}', flush=True)
     for epoch in range(first, args.epochs + 1):
+        if device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(device)
         seed = args.seed + epoch * world + rank
         torch.manual_seed(seed)
         random.seed(seed)
         train_generator.manual_seed(seed)
         sampler.set_epoch(epoch - 1)
         train_stats, _ = epoch_batches(model, wrapped, train_loader, cfg, optimizer, scaler,
-                                       device, args, True, epoch, primary)
+                                       device, args, True, epoch, primary, history)
         if train_stats['steps'] == 0:
             raise FloatingPointError('No optimizer updates this epoch')
         val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,
-                                           device, args, False, epoch, primary)
+                                           device, args, False, epoch, primary, history, train_stats["seconds"])
         if world > 1:
             gathered = [None] * world if primary else None
             dist.gather_object(records, gathered, dst=0)
@@ -283,8 +320,21 @@ def train(args, rank, world, local, device):
         temp = args.out / 'history.jsonl.tmp'
         temp.write_text(''.join(json.dumps(item, allow_nan=False) + '\n' for item in history))
         temp.replace(args.out / 'history.jsonl')
-        print(f'epoch {epoch}/{args.epochs} train={train_stats["loss"]:.4f} val={val_stats["loss"]:.4f} '
-              f'joint={key[0]:.4f} tight_AP={key[1]:.4f}', flush=True)
+        recent = [item['train']['seconds'] + item['validation']['seconds']
+                  for item in history[-3:] if 'seconds' in item['train']]
+        remaining = (args.epochs - epoch) * sum(recent) / len(recent)
+        status = (f'Epoch {epoch}/{args.epochs} · train {train_stats["frames_per_second"]:.1f} frames/s · '
+                  f'train {duration(train_stats["seconds"])} · validation {duration(val_stats["seconds"])} · '
+                  f'remaining training {duration(remaining)}')
+        write_report(args.out, history, live=status if epoch < args.epochs else None)
+        print(status, flush=True)
+        detection = report['center24']['detection']
+        ap = detection.get('tight_macro_AP_by_distance', {})
+        joint = report['center24']['joint']['macro_joint_F1']
+        if ap and joint is not None:
+            print(f'  Validation within 24 m | AP @ 25 cm {ap["0.25"]:.1%} | '
+                  f'AP @ 50 cm {ap["0.5"]:.1%} | detection + pose F1 {joint:.1%}', flush=True)
+
 
 
 def main():
