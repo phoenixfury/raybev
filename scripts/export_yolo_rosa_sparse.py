@@ -6,15 +6,17 @@ Calibration is baked into the head; camera order/normalization are explicit.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+PROJECT=Path(os.environ.get('RAYBEV_EXPORT_PROJECT',Path(__file__).resolve().parents[1])).resolve()
+sys.path[:0]=[str(PROJECT/'scripts'),str(PROJECT)]
 import torch
 from raybev.config import CAMERAS,CLASSES,DEFAULT_CALIBRATION
 from infer_yolo_rosa_sparse import load_model
 
 
-def export_model(model,output):
+def export_model(model,output,calibration_override=False):
     import onnx
     output=Path(output)
     if output.exists():raise FileExistsError('Choose a new sparse export directory')
@@ -43,8 +45,13 @@ def export_model(model,output):
     for name in ('encoder_four_camera','encoder_single_camera','sparse_head'):
         graph=onnx.load(str(output/(name+'.onnx')));onnx.checker.check_model(graph)
         operators[name]=sorted(set(node.op_type for node in graph.graph.node))
+    encoder_restore=('inverse ImageNet normalization, RGB-to-BGR, then multiply by 255'
+        if cfg.backbone=='edgeai_yolox_tiny' else 'inverse ImageNet normalization to RGB [0,1]')
     metadata=dict(architecture=cfg.architecture,cfg=cfg.to_dict(),camera_order=list(CAMERAS),classes=list(CLASSES),
-        image_input='RGB ImageNet-normalized NCHW; YOLO internally restores RGB [0,1]',
+        calibration_override=bool(calibration_override),
+        calibration_contract=('vehicle-specific runtime calibration; independently validate/fine-tune before deployment'
+                              if calibration_override else 'checkpoint calibration exact-match'),
+        image_input='RGB ImageNet-normalized NCHW; encoder applies '+encoder_restore,
         mean=[.485,.456,.406],std=[.229,.224,.225],feature_strides=list(cfg.feature_strides),
         native_image_sizes=model.projector.raw_size.tolist(),
         native_intrinsics=model.projector.intrinsics.tolist(),network_intrinsics=model.projector.network_intrinsics.tolist(),
@@ -112,9 +119,12 @@ def main():
     p.add_argument('--calibration',default=DEFAULT_CALIBRATION)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--verify',action='store_true',help='Requires onnxruntime; check all exported graphs at native shapes')
+    p.add_argument('--allow-calibration-override',action='store_true',
+                   help='Export with a vehicle calibration different from the checkpoint contract; requires independent validation/fine-tuning')
     a=p.parse_args();torch.set_num_threads(2)
-    model,state=load_model(a.checkpoint,a.calibration)
-    metadata=export_model(model,a.output)
+    model,state=load_model(a.checkpoint,a.calibration,
+                           enforce_calibration=not a.allow_calibration_override)
+    metadata=export_model(model,a.output,a.allow_calibration_override)
     metadata['calibration_sha256']=state['calibration_sha256'];metadata['backbone_initialization']=state['backbone_initialization']
     (a.output/'metadata.json').write_text(json.dumps(metadata,indent=2)+'\n')
     if a.verify:verify_export(model,a.output)
