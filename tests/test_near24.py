@@ -62,6 +62,11 @@ def test_targets_and_decoded_heading_respect_range(resolution):
     assert boxes.shape == (1, 10)
     assert abs(float(boxes[0, 6])) == pytest.approx(math.pi)
     assert boxes[0, 9] > .7
+    _, aligned = near24_loss(outputs, targets, cfg, facing_margin_weight=.25)
+    flipped = tuple(-value if name == 'front' else value for name, value in zip(raw, outputs))
+    _, reversed_front = near24_loss(flipped, targets, cfg, facing_margin_weight=.25)
+    assert aligned['facing_margin'] == 0
+    assert reversed_front['facing_margin'] > 0
     loss, _ = near24_loss(outputs, targets, cfg)
     loss.backward()
     assert torch.isfinite(loss) and all(output.grad is not None for output in outputs)

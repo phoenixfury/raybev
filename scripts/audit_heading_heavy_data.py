@@ -58,12 +58,20 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root',type=Path,required=True)
     p.add_argument('--calibration',default=DEFAULT_CALIBRATION)
+    p.add_argument('--near24-annotations',type=Path,
+                   help='Use the prepared near24 split and the 24 m center-radius filter')
     p.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
     if a.output.exists():raise FileExistsError(a.output)
     report={};tracks={};groups={}
+    cfg=SparseConfig()
+    if a.near24_annotations:
+        from raybev.near24 import Near24Config
+        cfg=Near24Config()
     for split in ('train','val'):
-        dataset=RosaCombinedDataset(a.root,f'annotations/fisheye3dod_infos_{split}.pkl',cfg=SparseConfig(),
+        annotation=f'fisheye3dod_infos_{split}.pkl'
+        annotation=(a.near24_annotations.resolve()/annotation if a.near24_annotations else f'annotations/{annotation}')
+        dataset=RosaCombinedDataset(a.root,annotation,cfg=cfg,
                                     calibration=a.calibration,box_frame='CLIDAR',strict_size=False)
         report[split],tracks[split],groups[split]=audit_dataset(dataset)
     report['train_seen_validation_tracks']={name:len(tracks['train'][name]&tracks['val'][name]) for name in CLASSES}

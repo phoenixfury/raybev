@@ -257,7 +257,7 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
 
 
 def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
-                   xy_loss_beta_m=None, vehicle_rank_loss=None):
+                   xy_loss_beta_m=None, vehicle_rank_loss=None, facing_margin_weight=0.):
     cfg = ModelConfig() if cfg is None else cfg
     heat_logits, reg_pred = (v.float() for v in output[:2])
     heat_target, reg_target, reg_mask = targets[:3]
@@ -305,12 +305,22 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
     yaw_prediction=pred[:,6:8]/norm.clamp(min=.1) if cfg.normalize_yaw_loss else pred[:,6:8]
     regression_prediction=torch.cat((pred[:,:6],yaw_prediction),dim=1)
     heading_loss=reg_pred.sum()*0.
+    facing_margin=heading_loss
     if cfg.heading_bins:
         if len(output)<4:raise ValueError('Binned-heading loss requires heading logits')
         heading_logits=output[3].float().permute(0,2,3,1)[reg_mask[:,0]]
         yaw=torch.atan2(truth[:,6],truth[:,7])
         if cfg.heading_encoding=='axis_direction':
             heading_loss=(facing_vector_loss(heading_logits,truth[:,6:8],cfg)*object_weights).sum()/count
+            if facing_margin_weight:
+                axis=.5*torch.atan2(pred[:,6].detach(),pred[:,7].detach())
+                unit=torch.stack((axis.sin(),axis.cos()),dim=1)
+                agreement=(unit*truth[:,6:8]).sum(dim=1)
+                signed_margin=(heading_logits*unit).sum(dim=1)*agreement.sign()
+                reliable_axis=agreement.abs()>=math.sqrt(.5)
+                penalty=(.5-signed_margin).clamp_min(0).square()
+                facing_margin=(penalty*reliable_axis*object_weights).sum()/count
+                heading_loss=heading_loss+facing_margin_weight*facing_margin
             truth=torch.cat((truth[:,:6],torch.stack(((2*yaw).sin(),(2*yaw).cos()),dim=1)),dim=1)
         else:
             bin_target,residual_target=heading_targets(yaw,cfg)
@@ -349,6 +359,7 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
         'heatmap': classification.detach(), 'regression': reg_loss.detach(),
         'quality':quality_loss.detach(),'yaw_norm':yaw_penalty.detach(),
         'heading_bin':heading_loss.detach(),'center_classification':center_loss.detach(),
+        'facing_margin':facing_margin.detach(),
         'heavy_classification':heavy_loss.detach(),
         'objectness':heat_loss.detach(),
         'heading_axis':(weighted[:,6:8].sum(dim=1)*object_weights).sum().detach()/count,

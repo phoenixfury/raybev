@@ -28,6 +28,8 @@ case "$BACKBONE" in
 esac
 if [[ -n "${RESUME:-}" ]]; then
   INIT=(--resume "$RESUME")
+elif [[ -n "${INIT_CHECKPOINT:-}" ]]; then
+  INIT=(--init-checkpoint "$INIT_CHECKPOINT")
 elif [[ "${RANDOM_INIT:-0}" == 1 ]]; then
   INIT=(--random-init)
 else

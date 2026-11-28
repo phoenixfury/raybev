@@ -45,6 +45,7 @@ def parse_args():
     parser.add_argument('--resolution', type=float, choices=(.20, .25), default=.20)
     initialization = parser.add_mutually_exclusive_group(required=True)
     initialization.add_argument('--backbone-weights', type=Path)
+    initialization.add_argument('--init-checkpoint', type=Path, help='Load trained model weights with a fresh optimizer')
     initialization.add_argument('--resume', type=Path, help='Resume from last.pt in the same run directory')
     initialization.add_argument('--random-init', action='store_true', help='Explicit ablation or CPU smoke')
     parser.add_argument('--epochs', type=int, default=20)
@@ -52,6 +53,7 @@ def parse_args():
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--lr', type=float, default=2.e-4)
     parser.add_argument('--encoder-lr-mult', type=float, default=.1)
+    parser.add_argument('--facing-margin-weight', type=float, default=0.)
     parser.add_argument('--rotation-probability', type=float, default=.5)
     parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
     parser.add_argument('--camera-dropout', type=float, default=.05)
@@ -62,6 +64,8 @@ def parse_args():
     parser.add_argument('--max-val-batches', type=int, help='Smoke only')
     parser.add_argument('--progress', choices=('auto', 'always', 'off'), default='auto')
     args = parser.parse_args()
+    if not math.isfinite(args.facing_margin_weight) or args.facing_margin_weight < 0:
+        parser.error('Facing margin weight must be finite and nonnegative')
     if min(args.epochs, args.batch_size) < 1 or args.workers < 0 or min(args.lr, args.encoder_lr_mult) <= 0:
         parser.error('Invalid training settings')
     if (not 0 <= args.rotation_probability <= 1 or not 0 <= args.camera_dropout <= 1 or
@@ -123,7 +127,7 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
     model.train(training)
     limit = args.max_train_batches if training else args.max_val_batches
     component_names = ('objectness', 'center_classification', 'heavy_classification',
-                       'regression', 'quality', 'heading_axis', 'heading_bin')
+                       'regression', 'quality', 'heading_axis', 'heading_bin', 'facing_margin')
     totals = torch.zeros(4 + len(component_names), device=device, dtype=torch.float64)
     predictions = []
     phase = 'near24 train' if training else 'near24 validation'
@@ -146,7 +150,7 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             with cuda_autocast(training and args.amp and device.type == 'cuda'):
                 outputs = (wrapped(images, rotation, args.feature_jitter_pixels, args.camera_dropout)
                            if training else model(images))
-            loss, parts = near24_loss(outputs, targets, cfg)
+            loss, parts = near24_loss(outputs, targets, cfg, args.facing_margin_weight if training else 0.)
         if not torch.isfinite(loss):
             raise FloatingPointError(f'Nonfinite {phase} loss')
         if training:
@@ -224,12 +228,24 @@ def train(args, rank, world, local, device):
         'epochs', 'batch_size', 'lr', 'encoder_lr_mult', 'rotation_probability', 'feature_jitter_pixels',
         'camera_dropout', 'seed', 'amp', 'workers', 'max_train_batches', 'max_val_batches')}
     schedule.update(world_size=world)
+    if args.facing_margin_weight:
+        schedule['facing_margin_weight'] = args.facing_margin_weight
     resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
+    warm = torch.load(args.init_checkpoint, map_location='cpu', weights_only=True) if args.init_checkpoint else None
     if resumed is not None:
         if (resumed['architecture'] != ARCHITECTURE or resumed['config'] != asdict(cfg) or
                 resumed['provenance'] != provenance or resumed['schedule'] != schedule):
             raise ValueError('Resume requires the same model, data, calibration, and training schedule')
         initialization = resumed['initialization']
+    elif warm is not None:
+        if (warm.get('architecture') != ARCHITECTURE or tuple(warm.get('classes', ())) != CLASSES
+                or warm.get('partial_smoke_only', True) or warm['config'] != asdict(cfg)
+                or warm['provenance'] != provenance):
+            raise ValueError('Warm start requires trained weights with matching model, data, and calibration')
+        initialization = dict(file=args.init_checkpoint.name, sha256=sha256(args.init_checkpoint),
+                              checkpoint_epoch=warm['epoch'])
+        if args.facing_margin_weight and cfg.facing_loss != 'unit_vector':
+            raise ValueError('Facing margin requires the continuous front-vector model')
     else:
         initialization = (dict(file=args.backbone_weights.name, sha256=sha256(args.backbone_weights))
                           if args.backbone_weights else dict(random_explicit=True))
@@ -237,6 +253,9 @@ def train(args, rank, world, local, device):
                           train_rotations=bool(args.rotation_probability)).to(device)
     if resumed is not None:
         model.load_state_dict(resumed['model'], strict=True)
+    elif warm is not None:
+        model.load_state_dict(warm['model'], strict=True)
+        del warm
     wrapped = (DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None,
                                        broadcast_buffers=False) if world > 1 else model)
     optimizer = torch.optim.AdamW([

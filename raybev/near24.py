@@ -265,9 +265,9 @@ def _balanced_vehicle_ranking(logits, classes, denominator):
     return group_means.sum() / (counts > 0).sum().clamp_min(1) * len(classes) / denominator
 
 
-def near24_loss(outputs, targets, cfg):
+def near24_loss(outputs, targets, cfg, facing_margin_weight=0.):
     return detection_loss(assemble_outputs(outputs), targets, cfg=cfg, xy_loss_beta_m=.10,
-                          vehicle_rank_loss=_balanced_vehicle_ranking)
+                          vehicle_rank_loss=_balanced_vehicle_ranking, facing_margin_weight=facing_margin_weight)
 
 
 def decode_near24(outputs, cfg, score_floor=.01):
