@@ -118,7 +118,27 @@ The export also supports `--probe-backbone yolox_tiny` and
 host environment, and host allocator library from the V4 setup. The SDK
 compile defaults to INT8 Gathers with the twelve protected INT16 lift seeds.
 Add `--promote-heading` for a measured shared-feature and heading-stem
-precision ablation. The compiled schedule still needs all static checks.
+precision ablation. Add `--promote-objectness` to test INT16 in the shared
+output, classification stem, and objectness logits. Use the same calibration
+frames and holdout for both compilations. The compiled schedule still needs
+all static checks.
+
+Use `--preserve-lift-projection-scale --sdk-rtos /path/to/sdk` for the packed
+lift scale correction. The compiler verifies the twelve depthwise identity
+projections in ONNX, then preserves each signed INT8 input range through its
+projection. The static audit checks the input and output scales in the
+compiled binary, including projections that widen to signed INT16.
+`--replay-calibration /path/to/previous/compiled` reuses the
+verified camera tensors of an identical export. The SDK recalibrates the new
+network on those inputs.
+Use `--promote-lift-accumulation` to test INT16 on the weighted products and
+their reductions. Add `--promote-lift-weights` to preserve precision in the
+interpolation weight maps and their expansions. Both options retain signed
+INT8 Gather inputs.
+With both options and the projection correction, use
+`--preserve-lift-accumulation-range` to guard the products, sums, and final
+concatenation against clipping. The range floors come from the normalized
+interpolation coefficients and the signed input domains.
 [SDK 9.1 setup and fixes](../raybev_yolox/README_TIDL_V4.md)
 
 ```bash
@@ -129,15 +149,18 @@ export TIDL_TOOLS_PATH=/path/to/patched/tidl_tools
 export LD_LIBRARY_PATH="$TIDL_TOOLS_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_PRELOAD=/path/to/host_alloc_probe.so
 SDK_PYTHON=/path/to/tidl91/python
+SDK_RTOS=/path/to/ti-processor-sdk-rtos-j784s4-evm-09_01_00_06
 
 "$SDK_PYTHON" scripts/tidl_near24.py compile \
-  --export work_dirs/near24_export --output work_dirs/near24_compiled
+  --export work_dirs/near24_export --output work_dirs/near24_compiled \
+  --sdk-rtos "$SDK_RTOS" --preserve-lift-projection-scale \
+  --promote-lift-accumulation --promote-lift-weights --preserve-lift-accumulation-range
 "$SDK_PYTHON" scripts/tidl_near24.py compare --export work_dirs/near24_export \
   --compiled work_dirs/near24_compiled --output work_dirs/near24_paired
 unset LD_PRELOAD
 
 python scripts/audit_near24_tidl.py --compiled work_dirs/near24_compiled \
-  --sdk-rtos /path/to/ti-processor-sdk-rtos-j784s4-evm-09_01_00_06 \
+  --sdk-rtos "$SDK_RTOS" \
   --output work_dirs/near24_static.json
 python scripts/score_near24_tidl.py --export work_dirs/near24_export \
   --compiled work_dirs/near24_compiled --paired work_dirs/near24_paired \
@@ -159,3 +182,117 @@ and `--allow-untrained-probe` when packaging. After confirming a free C7x
 core, run the package’s `run_tidl.sh` with `RAYBEV_CORE` set to that core and
 a new absolute result path. The native runner checks SDK status and all eight
 outputs and records per-frame timing. It measures the graph only.
+
+## Follow a run
+
+Open `metrics.html` in the run directory. Rank 0 refreshes the report during
+training and after validation. It shows detection AP at 25 and 50 cm, joint
+detection and pose F1, per-class recall and heading flips, throughput, and
+phase times. The live status estimates the remaining run from batch speed and
+observed validation time. The first estimate for the whole run appears during
+the first validation pass. Forward or serve the run directory on your usual
+server connection to view updates remotely.
+
+For an existing run, render its saved metrics with
+`python scripts/report_near24.py /path/to/run`. Runtime metrics are available
+for runs that recorded phase time.
+
+## Facing fine-tuning experiment
+
+Both arms start from the pinned YOLOX-Tiny epoch-20 weights with a fresh
+optimizer and cosine schedule. Defaults are six epochs, batch eight per GPU,
+two GPUs and a starting head learning rate of 0.00005. The facing arm keeps
+the existing front-vector regression and adds a weighted penalty when the
+front vector points the wrong way or has a weak projection onto the predicted
+axis. This penalty uses axes within 45° of the labeled axis and sends no
+gradient through the axis used as its reference. The graph and decoder stay
+the same. Validation uses the original loss in both arms.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ROOT=/path/to/native/camera/dataset bash scripts/launch_near24_facing.sh control
+CUDA_VISIBLE_DEVICES=0,1 ROOT=/path/to/native/camera/dataset bash scripts/launch_near24_facing.sh facing
+python scripts/compare_near24_facing.py work_dirs/near24_facing_control work_dirs/near24_facing_facing
+```
+
+Run the two commands sequentially if they share GPUs. Change batch size,
+epoch count, seed, or learning rate identically in both arms. The launcher
+accepts `DRY_RUN=1`, `INIT_CHECKPOINT`, `OUT`, and `RESUME`. The existing
+training dashboard is produced in each output directory.
+
+The comparison uses the same final epoch in both arms. Advance the facing
+candidate to TIDL validation if car heading flips fall by at least two
+percentage points, full-pose car hits increase at 20–24 m, and car recall at
+50 cm and class-average joint F1 each fall by at most one percentage point.
+Review the validation history alongside this comparison.
+
+For annotation review, use `scripts/audit_heading_heavy_data.py` with
+`--near24-annotations work_dirs/near24_annotations`. It records world-frame
+heading discontinuity candidates with sequence, track and frame tokens.
+These candidates can include identity switches and need visual review.
+
+## How to directly build after training
+
+```
+cd /home/mostafa/mmdetection3d/projects/raybev_lite
+set -euo pipefail
+
+RUN="$PWD/work_dirs/near24_control_continue"
+ROOT="$PWD/../../data/Custom/combined_bags_camera_ray_dedup_v2"
+LABELS="$PWD/work_dirs/near24_annotations"
+OUT="$RUN/tidl_$(date +%Y%m%d_%H%M%S)"
+
+PY=/home/mostafa/.conda/envs/openmmlab/bin/python
+SDK="$PWD/../raybev_yolox/exports"
+SDK_PY="$SDK/tidl91_python310/bin/python"
+BACKPORT="$SDK/ti_backport_sources"
+SDK_RTOS="$BACKPORT/ti-processor-sdk-rtos-j784s4-evm-09_01_00_06"
+
+# Export ONNX and prepare fresh calibration and holdout inputs.
+"$PY" scripts/export_near24.py \
+  --checkpoint "$RUN/best_reliable.pt" \
+  --root "$ROOT" \
+  --train-ann "$LABELS/fisheye3dod_infos_train.pkl" \
+  --val-ann "$LABELS/fisheye3dod_infos_val.pkl" \
+  --source-calibration "$RUN/source_calibration.json" \
+  --canonical-calibration "$RUN/canonical_calibration.json" \
+  --calibration-frames 16 --holdout-frames 24 \
+  --output "$OUT/onnx"
+```
+
+# Use a separate SDK tools copy for this build
+
+```
+cp -a "$SDK/tidl91_host_nonnegative_clip_20261127/tidl_tools" "$OUT/"
+
+(
+  export SOC=AM69A TIDL_RT_AVX_REF=1 RAYBEV_HOST_EXTMEM_L2=1
+  export RAYBEV_REMOVE_REDUNDANT_RESHAPE_COPY=1
+  export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+  export TIDL_TOOLS_PATH="$OUT/tidl_tools"
+  export LD_LIBRARY_PATH="$TIDL_TOOLS_PATH"
+  export LD_PRELOAD="$BACKPORT/host_alloc_probe.so"
+
+  "$SDK_PY" scripts/tidl_near24.py compile \
+    --export "$OUT/onnx" --output "$OUT/compiled" \
+    --sdk-rtos "$SDK_RTOS" \
+    --preserve-lift-projection-scale \
+    --promote-lift-accumulation --promote-lift-weights \
+    --preserve-lift-accumulation-range
+
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH \
+    "$PY" scripts/audit_near24_tidl.py \
+    --compiled "$OUT/compiled" --sdk-rtos "$SDK_RTOS" \
+    --output "$OUT/static.json"
+
+  "$SDK_PY" scripts/tidl_near24.py compare \
+    --export "$OUT/onnx" --compiled "$OUT/compiled" \
+    --output "$OUT/paired"
+)
+
+"$PY" scripts/score_near24_tidl.py \
+  --export "$OUT/onnx" --compiled "$OUT/compiled" \
+  --paired "$OUT/paired" --static-report "$OUT/static.json" \
+  --output "$OUT/host_accuracy.json"
+
+jq '{host_preflight_pass, task_gates}' "$OUT/host_accuracy.json"
+```

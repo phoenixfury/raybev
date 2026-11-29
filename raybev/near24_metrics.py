@@ -80,7 +80,8 @@ def _match(predictions, truth, class_aware):
 
 
 def _joint(predictions, truth, matches, gt_masks, prediction_masks, keys):
-    groups = [dict(gt=0, pred=0, joint=0, xy=[], yaw=[], confidence=[], tracks=set()) for _ in CLASSES]
+    groups = [dict(gt=0, pred=0, joint=0, xy=[], yaw=[], dimensions=[], confidence=[], tracks=set())
+              for _ in CLASSES]
     for ps, gs, assignment, gt_mask, pred_mask, frame_keys in zip(
             predictions, truth, matches, gt_masks, prediction_masks, keys):
         for idx in np.flatnonzero(gt_mask):
@@ -102,6 +103,7 @@ def _joint(predictions, truth, matches, gt_masks, prediction_masks, keys):
             yaw = abs(math.degrees(math.atan2(math.sin(delta), math.cos(delta))))
             ratios = np.maximum(pred[3:6]/box[3:6], box[3:6]/pred[3:6])
             group['xy'].append(float(np.linalg.norm(pred[:2] - box[:2])))
+            group['dimensions'].append(np.abs(pred[3:6] - box[3:6]))
             group['yaw'].append(yaw)
             group['confidence'].append(pred[9])
             group['joint'] += int(yaw <= JOINT_YAW_DEGREES and ratios.max() <= JOINT_DIMENSION_RATIO)
@@ -119,10 +121,13 @@ def _joint(predictions, truth, matches, gt_masks, prediction_masks, keys):
             }
         rows[name] = dict(
             gt_count=gt, distinct_tracks=len(group['tracks']), prediction_count=pred, matched_count=len(xy),
-            recall_at_0_5m=len(xy)/gt if gt else None, joint_tp=joint, joint_fp=pred-joint, joint_fn=gt-joint,
+            recall_at_0_5m=len(xy)/gt if gt else None, precision_at_0_5m=len(xy)/pred if pred else None,
+            joint_tp=joint, joint_fp=pred-joint, joint_fn=gt-joint,
+            full_pose_recall=joint/gt if gt else None,
             joint_F1=2*joint/max(gt+pred, 1),
             center_mean_m=float(xy.mean()) if len(xy) else None,
             center_p90_m=float(np.quantile(xy, .90)) if len(xy) else None,
+            dimension_mae_m=np.mean(group['dimensions'], axis=0).tolist() if len(xy) else None,
             axis_error_deg=float(np.minimum(yaw, 180-yaw).mean()) if len(yaw) else None,
             heading_mean_deg=float(yaw.mean()) if len(yaw) else None,
             heading_p90_deg=float(np.quantile(yaw, .90)) if len(yaw) else None,

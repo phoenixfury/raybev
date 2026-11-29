@@ -85,17 +85,25 @@ def write_report(run, history, live=None):
     latest = center(history[-1]) if history else None
     table = ''
     if latest:
-        def fmt(value, factor=1):
-            return '—' if value is None else f'{value*factor:.1f}'
+        def fmt(value, factor=1, digits=1):
+            return '—' if value is None else f'{value*factor:.{digits}f}'
+        ring = history[-1]['metrics']['20_to_24m']['joint']['classes']
         for name, row in latest['joint']['classes'].items():
             ap = latest['detection']['class_results'].get(name, {}).get('AP_by_distance') or {}
+            dimensions = row.get('dimension_mae_m')
+            pose = f'{ring[name]["joint_tp"]}/{ring[name]["gt_count"]}' if ring[name]['gt_count'] else '—'
             table += '<tr>' + ''.join(f'<td>{value}</td>' for value in (
                 name, row['gt_count'], fmt(ap.get('0.25'), 100), fmt(row['recall_at_0_5m'], 100),
-                fmt(row['center_p90_m'], 100), fmt(row['heading_mean_deg']), fmt(row['heading_flip_rate'], 100))) + '</tr>'
+                fmt(row.get('precision_at_0_5m'), 100), fmt(row['center_p90_m'], 100),
+                fmt(dimensions[0] if dimensions else None, digits=2), fmt(row['heading_mean_deg']),
+                fmt(row['heading_flip_rate'], 100), pose)) + '</tr>'
         table = (f'<section><h2>Per-class results · epoch {history[-1]["epoch"]}</h2>'
-                 '<p>Center and heading errors use matched detections. Read them alongside recall and label count.</p>'
+                 '<p>Center, length, and heading errors use matched detections. Full poses require the right class '
+                 'and center within 50 cm, heading within 30°, and all dimensions within a factor of 1.25.</p>'
                  '<div class="scroll"><table><thead><tr><th>Class</th><th>Labels</th><th>AP @ 25 cm (%)</th>'
-                 '<th>Recall @ 50 cm (%)</th><th>Center P90 (cm)</th><th>Mean heading error (°)</th><th>Front/back flips (%)</th>'
+                 '<th>Recall @ 50 cm (%)</th><th>Precision @ 50 cm (%)</th><th>Center P90 (cm)</th>'
+                 '<th>Length error (m)</th><th>Mean heading error (°)</th><th>Front/back flips (%)</th>'
+                 '<th>Full poses 20–24 m</th>'
                  '</tr></thead><tbody>' + table + '</tbody></table></div></section>')
     status = escape(live or ('Snapshot of completed epochs' if history else 'Waiting for training metrics'))
     refresh = '<meta http-equiv="refresh" content="20">' if live else ''

@@ -94,12 +94,17 @@ class TrackBalancedSampler(Sampler):
 
     def set_epoch(self,epoch):self.epoch=epoch
     def __len__(self):return math.ceil(len(self.dataset)/self.world)
-    def __iter__(self):
-        rng=np.random.RandomState(self.seed+self.epoch);indices=[]
+    def _global_draws(self):
+        rng=np.random.RandomState(self.seed+self.epoch)
         for _ in range(len(self)*self.world):
-            if not self.active or rng.rand()<.3:index=int(rng.randint(len(self.dataset)))
+            ci=None
+            if not self.active or rng.rand()<.3:
+                index=int(rng.randint(len(self.dataset)))
             else:
                 ci=int(rng.choice(self.active));tracks=self.groups[ci]
                 frames=tracks[int(rng.randint(len(tracks)))];index=frames[int(rng.randint(len(frames)))]
-            indices.append(index)
+            yield index,ci
+
+    def __iter__(self):
+        indices=[index for index,_ in self._global_draws()]
         return iter(indices[self.rank::self.world])

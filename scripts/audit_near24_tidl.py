@@ -4,11 +4,13 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
+from near24_tidl_calibration import LIFT_PROJECTIONS
 
 def inspect_network(network, sdk):
     includes = [sdk / path for path in ('c7x-mma-tidl/ti_dl/utils/perfsim', 'c7x-mma-tidl/arm-tidl/rt/inc',
@@ -113,7 +115,12 @@ def main():
         if len(columns) == 3 and columns[0].isdigit() and columns[1].isdigit():
             data_ids[columns[2].strip()] = int(columns[1])
     promoted = compiled['provider_options']['advanced_options:output_feature_16bit_names_list'].split(',')
-    promoted_types = {name: by_output.get(data_ids.get(name), {}).get('element_type') for name in promoted}
+    # DataConvert exposes float bindings with the original output names. The
+    # quantized producers for those bindings carry the SDK's _netFormat suffix.
+    promoted_types = {
+        name: by_output.get(data_ids.get(name + '_netFormat', data_ids.get(name)), {}).get('element_type')
+        for name in promoted
+    }
     schedule = (artifacts / 'tempDir' / network.stem / 'wlinfolog_0.txt').read_text()
     layout = audit_elementwise(schedule, by_output, layers)
     copies = audit_copy_shapes(schedule, layers)
@@ -129,6 +136,43 @@ def main():
                   layer_data_id_mismatches=mismatched_ids, gather_source_types=gather_types,
                   promoted_tensor_types=promoted_types,
                   elementwise=layout, copies=copies, static_pass=all(checks.values()), board_executed=False)
+    projection_scales = {}
+    if 'scale_preserved_lift_projections' in compiled:
+        for name in compiled['scale_preserved_lift_projections']:
+            projection = by_output.get(data_ids.get(name), {})
+            inputs = projection.get('inputs', [])
+            source = by_output.get(inputs[0], {}) if len(inputs) == 1 else {}
+            in_scale, out_scale = source.get('scale', 0.), projection.get('scale', 0.)
+            output_type = projection.get('element_type')
+            ratio = out_scale / in_scale if in_scale > 0 else 0.
+            exponent = round(math.log2(ratio)) if ratio > 0 else -1
+            same_scale = output_type == 1 and math.isclose(ratio, 1., rel_tol=1e-5)
+            widened = (output_type == 3 and 0 <= exponent <= 8 and
+                       math.isclose(ratio, 2.**exponent, rel_tol=1e-5))
+            passed = (source.get('element_type') == 1 and
+                      source.get('zero_point') == projection.get('zero_point') == 0 and
+                      (same_scale or widened))
+            projection_scales[name] = dict(input_scale=in_scale, output_scale=out_scale,
+                                           output_type=output_type, passed=passed)
+        checks['lift_identity_scales'] = (set(projection_scales) == set(LIFT_PROJECTIONS) and
+                                          all(row['passed'] for row in projection_scales.values()))
+        result['lift_projection_scales'] = projection_scales
+        result['static_pass'] = all(checks.values())
+    if 'bounded_lift_accumulation' in compiled:
+        source_max = max((128. / row['input_scale'] for row in projection_scales.values()
+                          if row['input_scale'] > 0), default=0.)
+        ranges = {}
+        for name, factor in compiled['bounded_lift_accumulation'].items():
+            layer = by_output.get(data_ids.get(name), {})
+            scale = layer.get('scale', 0.)
+            required = max(1., 1.1 * factor * source_max)
+            capacity = 32767. / scale if scale > 0 else 0.
+            passed = (source_max > 0 and layer.get('element_type') == 3 and layer.get('zero_point') == 0 and
+                      capacity >= .999 * required)
+            ranges[name] = dict(required=required, capacity=capacity, passed=passed)
+        checks['lift_accumulation_ranges'] = len(ranges) == 34 and all(row['passed'] for row in ranges.values())
+        result['lift_accumulation_ranges'] = ranges
+        result['static_pass'] = all(checks.values())
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(checks, indent=2))
     if not result['static_pass']:

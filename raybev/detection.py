@@ -167,7 +167,8 @@ def gaussian_radius(length_cells, width_cells, overlap=0.1):
     return max(0,int(min(r1,r2,r3)))
 
 
-def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=False):
+def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=False,
+                 facing_weights=None):
     """Batch of tensors or sequences of boxes, variable N each; no autocasting.
 
     Returns heatmap[B,K,H,W], regression[B,8,H,W], mask[B,1,H,W].
@@ -180,6 +181,8 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
     create a foreground/regression target or remove an overlapping known center.
     Avoid redundant targets when multiple objects share a cell by retaining
     the closer center to the cell midpoint.
+    Optional per-box facing weights follow that same owner and append a sixth
+    target. A zero weight suppresses direction loss while preserving the axis.
     """
     b = len(batch_boxes)
     h,w = cfg.bev_height,cfg.bev_width
@@ -198,13 +201,22 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
     mask = torch.zeros((b,1,h,w),dtype=torch.bool)
     owners = torch.full((b,1,h,w),-1,dtype=torch.long) if return_class_ids else None
     best = torch.full((b,1,h,w),float('inf'))
+    facing = None
+    if facing_weights is not None:
+        if not return_class_ids or len(facing_weights) != b:
+            raise ValueError('Facing weights require per-frame boxes and class-owner targets')
+        facing = torch.zeros((b,1,h,w),dtype=torch.float32)
     log_priors=torch.tensor(cfg.class_size_priors).log() if cfg.size_encoding=='class_relative' else torch.zeros(cfg.num_classes,3)
     if cfg.size_encoding=='shared_relative':
         log_priors=torch.tensor(cfg.size_reference).log().expand(cfg.num_classes,-1)
     for batch, boxes in enumerate(batch_boxes):
         if isinstance(boxes,torch.Tensor):
             boxes = boxes.detach().cpu().tolist()
-        for box in boxes:
+        weights = facing_weights[batch] if facing is not None else None
+        if weights is not None and (len(weights) != len(boxes) or
+                                    any(not 0 <= float(weight) <= 1 for weight in weights)):
+            raise ValueError('Facing weights must align with boxes and lie in [0, 1]')
+        for index, box in enumerate(boxes):
             if len(box) != 8:
                 raise ValueError("Each box must be [x,y,z,length,width,height,yaw,class_id] (8 values); velocities are not used")
             x,y,z,l,width,height,yaw,cls = (float(v) for v in box)
@@ -246,6 +258,8 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
             best[batch,0,i,j] = distance
             mask[batch,0,i,j] = True
             if owners is not None:owners[batch,0,i,j]=k
+            if facing is not None:
+                facing[batch,0,i,j] = 1. if weights is None else float(weights[index])
             regression[batch,:,i,j] = torch.tensor([
                 r-i,c-j,z,math.log(l)-float(log_priors[k,0]),math.log(width)-float(log_priors[k,1]),math.log(height)-float(log_priors[k,2]),
                 math.sin(yaw),math.cos(yaw)],dtype=torch.float32)
@@ -253,7 +267,9 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
     if return_class_ids:targets=targets+(owners.to(device),)
     if center_radius is not None and not return_class_ids:
         raise ValueError('A center radius requires return_class_ids=True for the background mask')
-    return targets+(valid_background.to(device),) if has_ignored or center_radius is not None else targets
+    if has_ignored or center_radius is not None or facing is not None:
+        targets += (valid_background.to(device),)
+    return targets + (facing.to(device),) if facing is not None else targets
 
 
 def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
@@ -277,7 +293,7 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
         classes=targets[3].clamp(min=0) if len(targets)>=4 else heat_target.argmax(dim=1,keepdim=True)
         class_weights=p.new_tensor(cfg.class_positive_weights)[classes]
     positive=-(torch.log(p) * (1-p).pow(2)*is_pos*class_weights)
-    background=targets[4] if len(targets)==5 else 1.
+    background=targets[4] if len(targets)>=5 else 1.
     neg_loss=-(torch.log(1-p)*p.pow(2)*neg_w*is_neg*background).sum()
     if cfg.class_balanced_losses:
         # Historical v3 only; new runs use global normalization below. Mixing
@@ -310,8 +326,11 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
         if len(output)<4:raise ValueError('Binned-heading loss requires heading logits')
         heading_logits=output[3].float().permute(0,2,3,1)[reg_mask[:,0]]
         yaw=torch.atan2(truth[:,6],truth[:,7])
+        heading_weights = object_weights
+        if len(targets) >= 6:
+            heading_weights = object_weights * targets[5][:,0][reg_mask[:,0]]
         if cfg.heading_encoding=='axis_direction':
-            heading_loss=(facing_vector_loss(heading_logits,truth[:,6:8],cfg)*object_weights).sum()/count
+            heading_loss=(facing_vector_loss(heading_logits,truth[:,6:8],cfg)*heading_weights).sum()/count
             if facing_margin_weight:
                 axis=.5*torch.atan2(pred[:,6].detach(),pred[:,7].detach())
                 unit=torch.stack((axis.sin(),axis.cos()),dim=1)
@@ -319,13 +338,13 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
                 signed_margin=(heading_logits*unit).sum(dim=1)*agreement.sign()
                 reliable_axis=agreement.abs()>=math.sqrt(.5)
                 penalty=(.5-signed_margin).clamp_min(0).square()
-                facing_margin=(penalty*reliable_axis*object_weights).sum()/count
+                facing_margin=(penalty*reliable_axis*heading_weights).sum()/count
                 heading_loss=heading_loss+facing_margin_weight*facing_margin
             truth=torch.cat((truth[:,:6],torch.stack(((2*yaw).sin(),(2*yaw).cos()),dim=1)),dim=1)
         else:
             bin_target,residual_target=heading_targets(yaw,cfg)
             truth=torch.cat((truth[:,:6],residual_target),dim=1)
-            heading_loss=(F.cross_entropy(heading_logits,bin_target,reduction='none')*object_weights).sum()/count
+            heading_loss=(F.cross_entropy(heading_logits,bin_target,reduction='none')*heading_weights).sum()/count
     regression_error=F.smooth_l1_loss(regression_prediction,truth,reduction='none')
     if xy_loss_beta_m is not None:
         xy_error_m=F.smooth_l1_loss(pred[:,:2]*cfg.bev_resolution,truth[:,:2]*cfg.bev_resolution,

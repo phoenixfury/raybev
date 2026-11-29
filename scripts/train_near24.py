@@ -2,7 +2,7 @@
 """Train RayBEV Lite near24 from reviewed ROSA labels with optional single-node DDP."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import timedelta
 from itertools import islice
 import json
@@ -28,6 +28,8 @@ from raybev.near24 import (ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Confi
                            decode_near24, near24_loss)
 from raybev.near24_lift import rotate_boxes
 from raybev.near24_metrics import evaluate_near24, footprint_boundary, selection_key, track_keys
+from raybev.near24_training import (DiverseNear24Sampler, TRAIN_STATISTICS, annotation_weights,
+                                    checked_revision, revised_config)
 from raybev.rosa_dataset import RosaCombinedDataset, collate_samples
 from raybev.sparse_training import TrackBalancedSampler
 from raybev.training import fit_training_config
@@ -54,6 +56,9 @@ def parse_args():
     parser.add_argument('--lr', type=float, default=2.e-4)
     parser.add_argument('--encoder-lr-mult', type=float, default=.1)
     parser.add_argument('--facing-margin-weight', type=float, default=0.)
+    parser.add_argument('--annotation-revision', type=Path,
+                        help='Verified TRAIN label revision linked to the source checkpoint')
+    parser.add_argument('--diverse-heavy-sampling', action='store_true')
     parser.add_argument('--rotation-probability', type=float, default=.5)
     parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
     parser.add_argument('--camera-dropout', type=float, default=.05)
@@ -73,6 +78,8 @@ def parse_args():
         parser.error('Invalid augmentation settings')
     if any(limit is not None and limit < 1 for limit in (args.max_train_batches, args.max_val_batches)):
         parser.error('Smoke limits must be positive')
+    if args.annotation_revision and not (args.init_checkpoint or args.resume):
+        parser.error('An annotation revision requires a trained initialization or resume')
     if args.resume is not None:
         if args.resume.resolve() != (args.out / 'last.pt').resolve():
             parser.error('--resume must point to last.pt under --out')
@@ -122,7 +129,7 @@ def configure_tensor_sharing(_worker=None):
 
 
 def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary,
-                  history, train_seconds=None):
+                  history, train_seconds=None, facing_by_token=None):
     started = monotonic()
     model.train(training)
     limit = args.max_train_batches if training else args.max_val_batches
@@ -143,7 +150,10 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             rotation = random.choice(ROTATION_ANGLES)
             boxes = [rotate_boxes(box, rotation) for box in boxes]
         images = images.to(device, non_blocking=True)
-        targets = make_targets(boxes, cfg, device, return_class_ids=True)
+        facing = [facing_by_token.get(token) for token in tokens] if facing_by_token else []
+        if all(weight is None for weight in facing):
+            facing = None
+        targets = make_targets(boxes, cfg, device, return_class_ids=True, facing_weights=facing)
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
@@ -230,20 +240,38 @@ def train(args, rank, world, local, device):
     schedule.update(world_size=world)
     if args.facing_margin_weight:
         schedule['facing_margin_weight'] = args.facing_margin_weight
+    if args.diverse_heavy_sampling:
+        schedule['diverse_heavy_sampling'] = True
     resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
     warm = torch.load(args.init_checkpoint, map_location='cpu', weights_only=True) if args.init_checkpoint else None
+    revision = None
+    facing_by_token = None
+    if args.annotation_revision:
+        revision = checked_revision(args.annotation_revision, provenance)
+        provenance['near24_revision_sha256'] = sha256(args.annotation_revision)
+        if resumed is not None:
+            cfg = replace(cfg, size_reference=tuple(resumed['config']['size_reference'])).validate()
+        else:
+            cfg = revised_config(cfg, warm, provenance, revision)
+        facing_by_token = annotation_weights(dataset_train)
     if resumed is not None:
         if (resumed['architecture'] != ARCHITECTURE or resumed['config'] != asdict(cfg) or
                 resumed['provenance'] != provenance or resumed['schedule'] != schedule):
             raise ValueError('Resume requires the same model, data, calibration, and training schedule')
         initialization = resumed['initialization']
     elif warm is not None:
+        model_config = asdict(cfg)
+        differing_fields = {name for name, value in model_config.items() if warm['config'].get(name) != value}
+        allowed_fields = TRAIN_STATISTICS if revision else set()
         if (warm.get('architecture') != ARCHITECTURE or tuple(warm.get('classes', ())) != CLASSES
-                or warm.get('partial_smoke_only', True) or warm['config'] != asdict(cfg)
-                or warm['provenance'] != provenance):
+                or warm.get('partial_smoke_only', True) or differing_fields - allowed_fields
+                or model_config.keys() != warm['config'].keys()
+                or (revision is None and warm['provenance'] != provenance)):
             raise ValueError('Warm start requires trained weights with matching model, data, and calibration')
         initialization = dict(file=args.init_checkpoint.name, sha256=sha256(args.init_checkpoint),
                               checkpoint_epoch=warm['epoch'])
+        if revision:
+            initialization['source_train_annotations_sha256'] = revision['source_train_annotations_sha256']
         if args.facing_margin_weight and cfg.facing_loss != 'unit_vector':
             raise ValueError('Facing margin requires the continuous front-vector model')
     else:
@@ -271,7 +299,8 @@ def train(args, rank, world, local, device):
         scaler.load_state_dict(resumed['scaler'])
         first, best, history = resumed['epoch'] + 1, tuple(resumed['best']), resumed['history']
         del resumed
-    sampler = TrackBalancedSampler(dataset_train, seed=args.seed, rank=rank, world_size=world)
+    sampler_class = DiverseNear24Sampler if args.diverse_heavy_sampling else TrackBalancedSampler
+    sampler = sampler_class(dataset_train, seed=args.seed, rank=rank, world_size=world)
     train_generator = torch.Generator()
     options = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_samples,
                    pin_memory=device.type == 'cuda', worker_init_fn=configure_tensor_sharing)
@@ -295,6 +324,8 @@ def train(args, rank, world, local, device):
         validation_keys = track_keys(dataset_val)
         print(f'{cfg.backbone}, {cfg.bev_height}x{cfg.bev_width}, ±24 m, ranks={world}, '
               f'batch/rank={args.batch_size}, TRAIN={len(dataset_train)}, VAL={len(dataset_val)}', flush=True)
+        if revision:
+            print(f'Verified TRAIN revision: {len(facing_by_token)} frames with facing weights', flush=True)
     for epoch in range(first, args.epochs + 1):
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
@@ -304,7 +335,7 @@ def train(args, rank, world, local, device):
         train_generator.manual_seed(seed)
         sampler.set_epoch(epoch - 1)
         train_stats, _ = epoch_batches(model, wrapped, train_loader, cfg, optimizer, scaler,
-                                       device, args, True, epoch, primary, history)
+                                       device, args, True, epoch, primary, history, facing_by_token=facing_by_token)
         if train_stats['steps'] == 0:
             raise FloatingPointError('No optimizer updates this epoch')
         val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,

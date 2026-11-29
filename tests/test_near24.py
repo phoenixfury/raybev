@@ -84,6 +84,27 @@ def test_full_resolution_packed_lift_matches_reference():
         torch.testing.assert_close(actual, source(features), atol=1.e-5, rtol=1.e-5)
 
 
+def test_facing_mask_uses_regression_owner_and_preserves_axis_and_box_loss():
+    cfg = Near24Config()
+    boxes = torch.tensor([[.02, .02, 0., 4., 2., 2., 0., 3.],
+                          [.10, .10, 0., 4., 2., 2., math.pi, 3.]])
+    targets = make_targets([boxes], cfg, return_class_ids=True)
+    masked = make_targets([boxes], cfg, return_class_ids=True, facing_weights=[[1., 0.]])
+    assert masked[2].sum() == 1 and masked[5][masked[2]].item() == 0.
+    for before, after in zip(targets, masked):
+        torch.testing.assert_close(before, after)
+    outputs = tuple(torch.zeros(1, c, cfg.bev_height, cfg.bev_width, requires_grad=True)
+                    for c in OUTPUT_CHANNELS.values())
+    _, original = near24_loss(outputs, targets, cfg)
+    loss, parts = near24_loss(outputs, masked, cfg)
+    assert original['heading_bin'] > 0 and parts['heading_bin'] == 0
+    for name in ('heading_axis', 'objectness', 'center_classification', 'size_regression'):
+        torch.testing.assert_close(parts[name], original[name])
+    loss.backward()
+    front = outputs[list(OUTPUT_CHANNELS).index('front')]
+    assert front.grad is not None and torch.count_nonzero(front.grad) == 0
+
+
 def test_pooling_rewrite_including_negative_padded_edges():
     values = -torch.rand(1, 2, 7, 9)
     smaller = F.max_pool2d(F.max_pool2d(values, 3, 1, 1), 3, 1, 1)

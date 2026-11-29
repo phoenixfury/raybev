@@ -16,8 +16,11 @@ def main():
                  'runtime-libs', 'cxx', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--host-task-report', type=Path)
-    parser.add_argument('--allow-untrained-probe', action='store_true',
-                        help='Explicit pre-training execution test using an audited, host-executed topology')
+    diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument('--allow-untrained-probe', action='store_true',
+                            help='Explicit pre-training execution test using an audited, host-executed topology')
+    diagnostic.add_argument('--benchmark-only', action='store_true',
+                            help='Measure a statically audited trained binary with a completed host task report')
     parser.add_argument('--max-samples', type=int)
     args = parser.parse_args()
     if args.output.exists() or args.max_samples is not None and args.max_samples < 1:
@@ -32,6 +35,7 @@ def main():
             any(report['network_sha256'] != digest or report['model_sha256'] != graph
                 for report in (compiled, static, tensors)) or tensors['provenance'] != 'host_tidl'):
         raise ValueError('Require static and host reports for the exact one-graph binary')
+    task = None
     if args.allow_untrained_probe:
         if compiled['trained']:
             raise ValueError('Use the normal task preflight for a trained checkpoint')
@@ -39,8 +43,11 @@ def main():
         if not compiled['trained'] or args.host_task_report is None:
             raise ValueError('Require a trained checkpoint and host task preflight, or an explicit untrained probe')
         task = json.loads(args.host_task_report.read_text())
-        if not task['host_preflight_pass'] or task['network_sha256'] != digest or task['model_sha256'] != graph:
-            raise ValueError('Host task gates failed or refer to a different graph')
+        if (task['network_sha256'] != digest or task['model_sha256'] != graph or
+                not task['static_pass'] or not task['compiled_trained_checkpoint']):
+            raise ValueError('Host task report must match the audited, trained graph')
+        if not task['host_preflight_pass'] and not args.benchmark_only:
+            raise ValueError('Host task gates failed')
     artifacts = args.compiled / 'artifacts'
     single_partition(artifacts / 'allowedNode.txt', metadata['model']['nodes'])
     network, binding = (artifacts / compiled[field] for field in ('network', 'binding'))
@@ -82,10 +89,13 @@ def main():
            f'-L{lib}', f'-Wl,-rpath-link,{lib}', f'-Wl,-rpath-link,{args.sdk_linux_lib}', '-Wl,-rpath,$ORIGIN/lib',
            '-lvx_tidl_rt', '-ltivision_apps', '-ldl', '-pthread', '-o', str(out / 'benchmark')]
     subprocess.run(cmd, check=True)
+    purpose = ('pretraining_probe' if args.allow_untrained_probe else
+               'isolated_runtime_benchmark' if args.benchmark_only else 'board_validation')
     manifest = dict(model_sha256=graph, network_sha256=digest, binding_sha256=compiled['binding_sha256'],
                     backbone=metadata['config']['backbone'], output_hw=metadata['output_hw'],
                     samples=[holdout[name] for name in selected], trained=compiled['trained'],
-                    static_audit=static, purpose='pretraining_probe' if args.allow_untrained_probe else 'board_validation',
+                    static_audit=static, purpose=purpose,
+                    host_preflight_pass=task['host_preflight_pass'] if task else None,
                     board_executed=False, detection_accuracy_qualified=False)
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     hw = metadata['output_hw'][0]
@@ -105,7 +115,7 @@ else
     cat "$OUT.log" >&2
     exit 1
 fi
-if grep -qE 'VX_ZONE_ERROR:[[:space:]]*\[|ERROR:|NODE_CREATE failed|Graph verify failed' "$OUT.log"; then
+if grep -qE 'VX_ZONE_ERROR:[[:space:]]*\[|(^|[[:space:]])ERROR:|NODE_CREATE failed|Graph verify failed' "$OUT.log"; then
     echo "Runtime reported an error. Discard timings." >&2
     exit 1
 fi

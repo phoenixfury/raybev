@@ -40,8 +40,10 @@ int main(int argc, char** argv) {
         std::printf("],\"pitch\":[");
         for (int j = 0; j < TIDL_DIM_MAX - 1; ++j)
             std::printf("%s%d", j ? "," : "", output.pitch[j]);
-        std::printf("],\"pad\":[%d,%d],\"nonnegative_clip\":%s,\"plain_copy\":%s}",
+        std::printf("],\"pad\":[%d,%d],\"scale\":%.9g,\"zero_point\":%d,"
+                    "\"nonnegative_clip\":%s,\"plain_copy\":%s}",
                     output.padH, output.padW,
+                    static_cast<double>(output.tensorScale), static_cast<int>(output.tensorZeroPoint),
                     layer.layerType == TIDL_EltWiseLayer && layer.actParams.actType == TIDL_Clip &&
                     layer.actParams.clipMin >= 0 ? "true" : "false",
                     layer.layerType == TIDL_DataConvertLayer &&
