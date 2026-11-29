@@ -273,7 +273,7 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
 
 
 def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
-                   xy_loss_beta_m=None, vehicle_rank_loss=None, facing_margin_weight=0.):
+                   xy_loss_beta_m=None, vehicle_rank_loss=None, facing_margin_weight=0., heavy_objectness_multiplier=1.):
     cfg = ModelConfig() if cfg is None else cfg
     heat_logits, reg_pred = (v.float() for v in output[:2])
     heat_target, reg_target, reg_mask = targets[:3]
@@ -292,6 +292,11 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
     if decoupled:
         classes=targets[3].clamp(min=0) if len(targets)>=4 else heat_target.argmax(dim=1,keepdim=True)
         class_weights=p.new_tensor(cfg.class_positive_weights)[classes]
+    if heavy_objectness_multiplier != 1.:
+        if not decoupled or len(targets) < 4:
+            raise ValueError('Heavy objectness weighting requires class-owned objectness targets')
+        heavy = (classes == 3) | (classes == 4) | (classes == 5)
+        class_weights = class_weights * (1. + heavy * (heavy_objectness_multiplier - 1.))
     positive=-(torch.log(p) * (1-p).pow(2)*is_pos*class_weights)
     background=targets[4] if len(targets)>=5 else 1.
     neg_loss=-(torch.log(1-p)*p.pow(2)*neg_w*is_neg*background).sum()

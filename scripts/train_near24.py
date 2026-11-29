@@ -59,6 +59,7 @@ def parse_args():
     parser.add_argument('--annotation-revision', type=Path,
                         help='Verified TRAIN label revision linked to the source checkpoint')
     parser.add_argument('--diverse-heavy-sampling', action='store_true')
+    parser.add_argument('--heavy-objectness-multiplier', type=float, default=1.)
     parser.add_argument('--rotation-probability', type=float, default=.5)
     parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
     parser.add_argument('--camera-dropout', type=float, default=.05)
@@ -78,6 +79,8 @@ def parse_args():
         parser.error('Invalid augmentation settings')
     if any(limit is not None and limit < 1 for limit in (args.max_train_batches, args.max_val_batches)):
         parser.error('Smoke limits must be positive')
+    if not math.isfinite(args.heavy_objectness_multiplier) or args.heavy_objectness_multiplier < 1.:
+        parser.error("Heavy objectness multiplier must be finite and at least one")
     if args.annotation_revision and not (args.init_checkpoint or args.resume):
         parser.error('An annotation revision requires a trained initialization or resume')
     if args.resume is not None:
@@ -160,7 +163,8 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             with cuda_autocast(training and args.amp and device.type == 'cuda'):
                 outputs = (wrapped(images, rotation, args.feature_jitter_pixels, args.camera_dropout)
                            if training else model(images))
-            loss, parts = near24_loss(outputs, targets, cfg, args.facing_margin_weight if training else 0.)
+            loss, parts = near24_loss(outputs, targets, cfg, args.facing_margin_weight if training else 0.,
+                                      args.heavy_objectness_multiplier if training else 1.)
         if not torch.isfinite(loss):
             raise FloatingPointError(f'Nonfinite {phase} loss')
         if training:
@@ -240,6 +244,8 @@ def train(args, rank, world, local, device):
     schedule.update(world_size=world)
     if args.facing_margin_weight:
         schedule['facing_margin_weight'] = args.facing_margin_weight
+    if args.heavy_objectness_multiplier != 1.:
+        schedule['heavy_objectness_multiplier'] = args.heavy_objectness_multiplier
     if args.diverse_heavy_sampling:
         schedule['diverse_heavy_sampling'] = True
     resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
