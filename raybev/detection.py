@@ -167,8 +167,44 @@ def gaussian_radius(length_cells, width_cells, overlap=0.1):
     return max(0,int(min(r1,r2,r3)))
 
 
+def _move_center_targets(heat, regression, mask, owners, background, facing, moves, cfg):
+    """Move an owned positive into a free axial neighbor with the same metric target."""
+    reserved = mask.clone()
+    height, width = mask.shape
+    for (i, j), (di, dj) in moves.items():
+        if abs(di) + abs(dj) != 1:
+            raise ValueError('Center moves must be one axial cell')
+        row, col = i + di, j + dj
+        if not (0 <= row < height and 0 <= col < width):
+            continue
+        if reserved[row, col] or not background[row, col]:
+            continue
+        radius = getattr(cfg, 'center_radius_m', None)
+        if radius is not None:
+            x = cfg.bev_x_max - (row + .5) * cfg.bev_resolution
+            y = cfg.bev_y_max - (col + .5) * cfg.bev_resolution
+            if x*x + y*y > radius*radius:
+                continue
+        label = int(owners[i, j])
+        if ((heat[:, i, j] >= 1 - 1.e-5).sum() != 1 or
+                (heat[:, row, col] >= 1 - 1.e-5).any()):
+            continue
+        heat[label, i, j] = min(float(heat[label, row, col]), .99)
+        heat[label, row, col] = 1.
+        regression[:, row, col] = regression[:, i, j]
+        regression[0, row, col] -= di
+        regression[1, row, col] -= dj
+        regression[:, i, j] = 0.
+        mask[i, j], mask[row, col] = False, True
+        owners[i, j], owners[row, col] = -1, label
+        if facing is not None:
+            facing[row, col] = facing[i, j]
+            facing[i, j] = 0.
+        reserved[row, col] = True
+
+
 def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=False,
-                 facing_weights=None):
+                 facing_weights=None, center_neighbors=None):
     """Batch of tensors or sequences of boxes, variable N each; no autocasting.
 
     Returns heatmap[B,K,H,W], regression[B,8,H,W], mask[B,1,H,W].
@@ -183,6 +219,7 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
     the closer center to the cell midpoint.
     Optional per-box facing weights follow that same owner and append a sixth
     target. A zero weight suppresses direction loss while preserving the axis.
+    Optional center_neighbors maps box indices to axial cell moves per frame.
     """
     b = len(batch_boxes)
     h,w = cfg.bev_height,cfg.bev_width
@@ -206,10 +243,14 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
         if not return_class_ids or len(facing_weights) != b:
             raise ValueError('Facing weights require per-frame boxes and class-owner targets')
         facing = torch.zeros((b,1,h,w),dtype=torch.float32)
+    if center_neighbors is not None and (len(center_neighbors) != b or not return_class_ids):
+        raise ValueError('Center moves require per-frame boxes and class-owner targets')
     log_priors=torch.tensor(cfg.class_size_priors).log() if cfg.size_encoding=='class_relative' else torch.zeros(cfg.num_classes,3)
     if cfg.size_encoding=='shared_relative':
         log_priors=torch.tensor(cfg.size_reference).log().expand(cfg.num_classes,-1)
     for batch, boxes in enumerate(batch_boxes):
+        requests = center_neighbors[batch] if center_neighbors is not None else {}
+        moves = {}
         if isinstance(boxes,torch.Tensor):
             boxes = boxes.detach().cpu().tolist()
         weights = facing_weights[batch] if facing is not None else None
@@ -258,11 +299,20 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
             best[batch,0,i,j] = distance
             mask[batch,0,i,j] = True
             if owners is not None:owners[batch,0,i,j]=k
+            if requests:
+                if index in requests:
+                    moves[i, j] = requests[index]
+                else:
+                    moves.pop((i, j), None)
             if facing is not None:
                 facing[batch,0,i,j] = 1. if weights is None else float(weights[index])
             regression[batch,:,i,j] = torch.tensor([
                 r-i,c-j,z,math.log(l)-float(log_priors[k,0]),math.log(width)-float(log_priors[k,1]),math.log(height)-float(log_priors[k,2]),
                 math.sin(yaw),math.cos(yaw)],dtype=torch.float32)
+        if moves:
+            _move_center_targets(heat[batch], regression[batch], mask[batch, 0], owners[batch, 0],
+                                 valid_background[batch, 0], None if facing is None else facing[batch, 0],
+                                 moves, cfg)
     targets=(heat.to(device),regression.to(device),mask.to(device))
     if return_class_ids:targets=targets+(owners.to(device),)
     if center_radius is not None and not return_class_ids:

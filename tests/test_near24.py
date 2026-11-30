@@ -15,7 +15,7 @@ from prepare_near24_annotations import prepare_split
 from raybev.detection import make_targets
 from raybev.near24 import OUTPUT_CHANNELS, Near24Config, decode_near24, near24_loss
 from raybev.near24_lift import PackedLift, ReferenceLift
-from raybev.near24_metrics import evaluate_near24
+from raybev.near24_metrics import center_precision_sweep, evaluate_near24
 
 
 def test_prepare_radius_uses_baselink_and_preserves_track_alignment(tmp_path):
@@ -109,6 +109,42 @@ def test_pooling_rewrite_including_negative_padded_edges():
     values = -torch.rand(1, 2, 7, 9)
     smaller = F.max_pool2d(F.max_pool2d(values, 3, 1, 1), 3, 1, 1)
     torch.testing.assert_close(smaller, F.max_pool2d(values, 5, 1, 2), atol=0, rtol=0)
+
+
+def test_neighbor_center_keeps_metric_target_and_avoids_other_centers():
+    cfg = Near24Config()
+    truck = torch.tensor([[.1, .1, 0., 8., 2.5, 3., .3, 3.]])
+    normal = make_targets([truck], cfg, return_class_ids=True, facing_weights=[[0.]])
+    moved = make_targets([truck], cfg, return_class_ids=True, facing_weights=[[0.]],
+                         center_neighbors=[{0: (1, 0)}])
+    _, _, row, col = moved[2].nonzero()[0]
+    assert moved[2].sum() == 1 and (moved[0] == 1).sum() == 1
+    assert moved[3][0, 0, row, col] == 3 and moved[5][0, 0, row, col] == 0
+    dxy = moved[1][0, :2, row, col]
+    center = 24. - (torch.tensor([row, col]) + .5 + dxy) * cfg.bev_resolution
+    torch.testing.assert_close(center, truck[0, :2], atol=2.e-6, rtol=0.)
+    torch.testing.assert_close(moved[1][0, 2:, row, col], normal[1][0, 2:, row - 1, col])
+
+    car = torch.tensor([[-.1, .1, 0., 4., 2., 2., 0., 0.]])
+    crowded = torch.cat((truck, car))
+    a = make_targets([crowded], cfg, return_class_ids=True)
+    b = make_targets([crowded], cfg, return_class_ids=True, center_neighbors=[{0: (1, 0)}])
+    for original, protected in zip(a, b):
+        torch.testing.assert_close(original, protected)
+
+
+def test_center_precision_sweep_matches_operating_counts_across_radius_boundary():
+    truth = [np.array([[20.1, 0., 0., 5., 2., 2., 0., 3.]], dtype=np.float32)]
+    predictions = [np.array([[19.9, 0., 0., 5., 2., 2., 0., 3., .13, 1.],
+                             [21.0, 0., 0., 5., 2., 2., 0., 3., .10, 1.],
+                             [23.0, 0., 0., 5., 2., 2., 0., 3., .08, 1.]], dtype=np.float32)]
+    report = evaluate_near24(predictions, truth)
+    sweep = center_precision_sweep(predictions, truth)
+    for split, by_class in sweep['splits'].items():
+        observed = report[split]['joint']['classes']['truck']
+        at = sweep['thresholds'].index(.1)
+        assert by_class['truck']['matched'][at] == observed['matched_count'] == 1
+        assert by_class['truck']['predicted'][at] == observed['prediction_count'] == 2
 
 
 def test_near24_metrics_keep_localization_classification_and_flips_separate():

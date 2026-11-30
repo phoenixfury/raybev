@@ -59,6 +59,44 @@ def annotation_weights(dataset):
     return result
 
 
+def center_view_indices(path, dataset, provenance):
+    """Resolve audited raw box indices to TRAIN target indices."""
+    manifest = json.loads(path.read_text())
+    if (manifest.get('version') != 'near24_center_views_v1' or
+            any(manifest.get(key) != provenance[key] for key in
+                ('train_annotations_sha256', 'source_calibration_sha256'))):
+        raise ValueError('Center-view manifest differs from TRAIN annotations or calibration')
+    pending = defaultdict(dict)
+    for entry in manifest['boxes']:
+        token, index = str(entry['token']), entry['index']
+        if index in pending[token]:
+            raise ValueError(f'Duplicate center-view box in {token}')
+        pending[token][index] = entry
+    result = {}
+    for row, indices, boxes in zip(dataset.rows, dataset.box_source_indices, dataset.boxes):
+        token = str(row['token'])
+        entries = pending.pop(token, {})
+        if not entries:
+            continue
+        if row['metainfo'].get('temporal_split') != 'train':
+            raise ValueError('Center-view eligibility is TRAIN-only')
+        for target_index, source_index in enumerate(indices):
+            if source_index not in entries:
+                continue
+            entry = entries.pop(source_index)
+            label = int(boxes[target_index, 7])
+            if (label not in HEAVY_CLASSES or CLASSES[label] != entry['class_name'] or
+                    str(row['metainfo']['sequence_id']) != entry['sequence'] or
+                    str(row['annos']['gt_ids'][source_index]) != entry['track']):
+                raise ValueError(f'Center-view box identity differs in {token}')
+            result.setdefault(token, []).append(target_index)
+        if entries:
+            raise ValueError(f'Center-view box has no valid near24 target in {token}')
+    if pending or not result:
+        raise ValueError('Center-view manifest must identify existing TRAIN targets')
+    return result
+
+
 def viewpoint_bins(box):
     radius = math.hypot(box[0], box[1])
     angle = math.atan2(-box[1], -box[0]) - box[6]

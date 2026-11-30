@@ -27,9 +27,9 @@ from raybev.detection import make_targets
 from raybev.near24 import (ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Config, Near24Network,
                            decode_near24, near24_loss)
 from raybev.near24_lift import rotate_boxes
-from raybev.near24_metrics import evaluate_near24, footprint_boundary, selection_key, track_keys
+from raybev.near24_metrics import center_precision_sweep, evaluate_near24, footprint_boundary, selection_key, track_keys
 from raybev.near24_training import (DiverseNear24Sampler, TRAIN_STATISTICS, annotation_weights,
-                                    checked_revision, revised_config)
+                                    center_view_indices, checked_revision, revised_config)
 from raybev.rosa_dataset import RosaCombinedDataset, collate_samples
 from raybev.sparse_training import TrackBalancedSampler
 from raybev.training import fit_training_config
@@ -60,6 +60,8 @@ def parse_args():
                         help='Verified TRAIN label revision linked to the source checkpoint')
     parser.add_argument('--diverse-heavy-sampling', action='store_true')
     parser.add_argument('--heavy-objectness-multiplier', type=float, default=1.)
+    parser.add_argument('--center-view-manifest', type=Path)
+    parser.add_argument('--center-view-probability', type=float, default=0.)
     parser.add_argument('--rotation-probability', type=float, default=.5)
     parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
     parser.add_argument('--camera-dropout', type=float, default=.05)
@@ -81,6 +83,9 @@ def parse_args():
         parser.error('Smoke limits must be positive')
     if not math.isfinite(args.heavy_objectness_multiplier) or args.heavy_objectness_multiplier < 1.:
         parser.error("Heavy objectness multiplier must be finite and at least one")
+    if not 0. <= args.center_view_probability <= 1. or (
+            args.center_view_probability and not args.center_view_manifest):
+        parser.error('A probability in [0, 1] and audited TRAIN manifest are required for center moves')
     if args.annotation_revision and not (args.init_checkpoint or args.resume):
         parser.error('An annotation revision requires a trained initialization or resume')
     if args.resume is not None:
@@ -132,7 +137,7 @@ def configure_tensor_sharing(_worker=None):
 
 
 def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary,
-                  history, train_seconds=None, facing_by_token=None):
+                  history, train_seconds=None, facing_by_token=None, center_views=None):
     started = monotonic()
     model.train(training)
     limit = args.max_train_batches if training else args.max_val_batches
@@ -147,6 +152,8 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
     prior_val = [row['validation']['seconds'] for row in history[-3:] if 'seconds' in row['validation']]
     val_estimate = sum(prior_val) / len(prior_val) if prior_val else None
     last_report = started
+    center_rng = random.Random(f'{args.seed}:{epoch}:{dist.get_rank() if dist.is_initialized() else 0}')
+    axial = ((-1, 0), (1, 0), (0, -1), (0, 1))
     for batch_number, (images, boxes, tokens) in enumerate(islice(loader, limit), 1):
         rotation = 0
         if training and random.random() < args.rotation_probability:
@@ -156,7 +163,12 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
         facing = [facing_by_token.get(token) for token in tokens] if facing_by_token else []
         if all(weight is None for weight in facing):
             facing = None
-        targets = make_targets(boxes, cfg, device, return_class_ids=True, facing_weights=facing)
+        moves = None
+        if center_views and args.center_view_probability:
+            moves = [{index: center_rng.choice(axial) for index in center_views.get(token, ())
+                      if center_rng.random() < args.center_view_probability} for token in tokens]
+        targets = make_targets(boxes, cfg, device, return_class_ids=True, facing_weights=facing,
+                               center_neighbors=moves)
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
@@ -238,6 +250,8 @@ def train(args, rank, world, local, device):
         canonical_warp=CANONICAL_WARP_VERSION,
     )
     partial = args.max_train_batches is not None or args.max_val_batches is not None
+    center_views = (center_view_indices(args.center_view_manifest, dataset_train, provenance)
+                    if args.center_view_manifest else None)
     schedule = {key: getattr(args, key) for key in (
         'epochs', 'batch_size', 'lr', 'encoder_lr_mult', 'rotation_probability', 'feature_jitter_pixels',
         'camera_dropout', 'seed', 'amp', 'workers', 'max_train_batches', 'max_val_batches')}
@@ -248,6 +262,9 @@ def train(args, rank, world, local, device):
         schedule['heavy_objectness_multiplier'] = args.heavy_objectness_multiplier
     if args.diverse_heavy_sampling:
         schedule['diverse_heavy_sampling'] = True
+    if args.center_view_manifest:
+        schedule['center_view_manifest_sha256'] = sha256(args.center_view_manifest)
+        schedule['center_view_probability'] = args.center_view_probability
     resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
     warm = torch.load(args.init_checkpoint, map_location='cpu', weights_only=True) if args.init_checkpoint else None
     revision = None
@@ -332,6 +349,9 @@ def train(args, rank, world, local, device):
               f'batch/rank={args.batch_size}, TRAIN={len(dataset_train)}, VAL={len(dataset_val)}', flush=True)
         if revision:
             print(f'Verified TRAIN revision: {len(facing_by_token)} frames with facing weights', flush=True)
+        if center_views:
+            print(f'Center views: {sum(map(len, center_views.values()))} eligible boxes '
+                  f'at probability {args.center_view_probability:.2f}', flush=True)
     for epoch in range(first, args.epochs + 1):
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
@@ -341,7 +361,8 @@ def train(args, rank, world, local, device):
         train_generator.manual_seed(seed)
         sampler.set_epoch(epoch - 1)
         train_stats, _ = epoch_batches(model, wrapped, train_loader, cfg, optimizer, scaler,
-                                       device, args, True, epoch, primary, history, facing_by_token=facing_by_token)
+                                       device, args, True, epoch, primary, history,
+                                       facing_by_token=facing_by_token, center_views=center_views)
         if train_stats['steps'] == 0:
             raise FloatingPointError('No optimizer updates this epoch')
         val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,
@@ -359,9 +380,11 @@ def train(args, rank, world, local, device):
                 (args.max_val_batches is None and set(merged) != set(val_tokens))):
             raise RuntimeError('Duplicate or incomplete validation predictions')
         indices = [i for i, token in enumerate(val_tokens) if token in merged]
-        report = evaluate_near24([merged[val_tokens[i]] for i in indices],
-                                 [dataset_val.boxes[i].numpy() for i in indices],
-                                 [validation_keys[i] for i in indices], training_keys)
+        predictions = [merged[val_tokens[i]] for i in indices]
+        truth = [dataset_val.boxes[i].numpy() for i in indices]
+        report = evaluate_near24(predictions, truth, [validation_keys[i] for i in indices], training_keys)
+        if center_views:
+            report['center_precision_sweep'] = center_precision_sweep(predictions, truth)
         key = selection_key(report)
         row = dict(epoch=epoch, train=train_stats, validation=val_stats, selection=key, metrics=report)
         history.append(row)

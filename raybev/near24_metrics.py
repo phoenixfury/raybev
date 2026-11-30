@@ -63,9 +63,9 @@ def _range(boxes, lower, upper):
     return (distance > lower) & (distance <= upper)
 
 
-def _match(predictions, truth, class_aware):
+def _match(predictions, truth, class_aware, threshold=SCORE_THRESHOLD):
     matches, used = {}, set()
-    confident = np.flatnonzero(predictions[:, 8] >= SCORE_THRESHOLD)
+    confident = np.flatnonzero(predictions[:, 8] >= threshold)
     for index in confident[np.argsort(-predictions[confident, 8], kind='stable')]:
         box = predictions[index]
         distances = np.linalg.norm(truth[:, :2] - box[:2], axis=1)
@@ -77,6 +77,38 @@ def _match(predictions, truth, class_aware):
             matches[index] = nearest
             used.add(nearest)
     return matches
+
+
+def center_precision_sweep(predictions, truth):
+    """Count 50 cm matches over score prefixes of the same greedy assignment."""
+    scores = np.arange(1, 51, dtype=np.float32) / 100
+    splits = ('center24', '20_to_24m')
+    matched = np.zeros((2, len(CLASSES), len(scores)), dtype=np.int64)
+    predicted = np.zeros_like(matched)
+    support = np.zeros((2, len(CLASSES)), dtype=np.int64)
+    for ps, gs in zip(predictions, truth):
+        ps = ps[_range(ps, -1., 24.)]
+        gs = gs[_range(gs, -1., 24.)]
+        labels = ps[:, 7].astype(int)
+        truth_labels = gs[:, 7].astype(int)
+        active = ps[:, 8, None] >= scores
+        assignments = _match(ps, gs, class_aware=True, threshold=.01)
+        detections = np.array(list(assignments), dtype=int)
+        paired = np.array(list(assignments.values()), dtype=int)
+        truth_ring = _range(gs, 20., 24.)
+        prediction_ring = _range(ps, 20., 24.)
+        prediction_ring[detections] = truth_ring[paired]
+        for split, (gt_keep, pred_keep) in enumerate((
+                (np.ones(len(gs), bool), np.ones(len(ps), bool)), (truth_ring, prediction_ring))):
+            support[split] += np.bincount(truth_labels[gt_keep], minlength=len(CLASSES))
+            np.add.at(predicted[split], labels[pred_keep], active[pred_keep])
+            hits = detections[gt_keep[paired]]
+            np.add.at(matched[split], labels[hits], active[hits])
+    return dict(thresholds=[value / 100 for value in range(1, 51)],
+                splits={split: {name: dict(gt_count=int(support[i, j]),
+                                            predicted=predicted[i, j].tolist(),
+                                            matched=matched[i, j].tolist())
+                                for j, name in enumerate(CLASSES)} for i, split in enumerate(splits)})
 
 
 def _joint(predictions, truth, matches, gt_masks, prediction_masks, keys):
