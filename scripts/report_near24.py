@@ -82,6 +82,24 @@ def write_report(run, history, live=None):
             ('Train', points(lambda row: row['train']['loss'])),
             ('Validation', points(lambda row: row['validation']['loss']))]),
     ]
+    if history and 'close_side_heading' in history[-1]['metrics']:
+        def side_car(row):
+            return row['metrics']['close_side_heading']['car']
+
+        def flips(row):
+            data = side_car(row)
+            return data['flip_count'] / data['matched_count'] if data['matched_count'] else None
+
+        sections[:0] = [
+            chart('Close-side car heading (%)',
+                  'Within 12 m. Heading hits use all labels. Flips are measured on matched detections.', [
+                      ('Heading within 30°', points(lambda row: side_car(row)['directed_recall'], 100)),
+                      ('Front/back flips', points(flips, 100))]),
+            chart('Close-side car yaw error (degrees)',
+                  'Mean directed heading error and unsigned body-axis error on matched detections.', [
+                      ('Directed', points(lambda row: side_car(row)['directed_mae_deg'])),
+                      ('Unsigned axis', points(lambda row: side_car(row)['axis_mae_deg']))]),
+        ]
     latest = center(history[-1]) if history else None
     table = ''
     if latest:

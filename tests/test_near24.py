@@ -147,6 +147,23 @@ def test_center_precision_sweep_matches_operating_counts_across_radius_boundary(
         assert by_class['truck']['predicted'][at] == observed['prediction_count'] == 2
 
 
+def test_verified_facing_likelihood_penalizes_reversed_sign_and_respects_masks():
+    cfg = Near24Config()
+    box = torch.tensor([[.1, .1, 0., 4., 2., 2., 0., 0.]])
+    targets = make_targets([box], cfg, return_class_ids=True, facing_priority=[[1.]])
+    masked = make_targets([box], cfg, return_class_ids=True, facing_priority=[[1.]], facing_weights=[[0.]])
+    raw = {name: torch.zeros(1, count, cfg.bev_height, cfg.bev_width)
+           for name, count in OUTPUT_CHANNELS.items()}
+    raw['axis'][:, 1] = 1
+    raw['front'][:, 1] = 1
+    _, forward = near24_loss(tuple(raw.values()), targets, cfg, verified_facing_weight=1.)
+    raw['front'] *= -1
+    _, reverse = near24_loss(tuple(raw.values()), targets, cfg, verified_facing_weight=1.)
+    _, uncertain = near24_loss(tuple(raw.values()), masked, cfg, verified_facing_weight=1.)
+    assert reverse['verified_facing'] > forward['verified_facing'] > 0
+    assert uncertain['verified_facing'] == 0
+
+
 def test_near24_metrics_keep_localization_classification_and_flips_separate():
     truth = np.array([[21., 0, 0, 4, 2, 2, 0, 3], [5., 0, 0, 4, 2, 2, 0, 0]])
     predictions = np.column_stack((truth.copy(), [.9, .8], [.8, .9]))

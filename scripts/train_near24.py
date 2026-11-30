@@ -26,6 +26,8 @@ from raybev.config import CLASSES
 from raybev.detection import make_targets
 from raybev.near24 import (ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Config, Near24Network,
                            decode_near24, near24_loss)
+from raybev.near24_heading_focus import (HeadingViewSampler, corrupt_side_views, focused_selection, freeze_for_heading,
+                                         heading_train_mode, heading_view_report, load_heading_evidence)
 from raybev.near24_lift import rotate_boxes
 from raybev.near24_metrics import center_precision_sweep, evaluate_near24, footprint_boundary, selection_key, track_keys
 from raybev.near24_training import (DiverseNear24Sampler, TRAIN_STATISTICS, annotation_weights,
@@ -62,6 +64,9 @@ def parse_args():
     parser.add_argument('--heavy-objectness-multiplier', type=float, default=1.)
     parser.add_argument('--center-view-manifest', type=Path)
     parser.add_argument('--center-view-probability', type=float, default=0.)
+    parser.add_argument('--heading-evidence', type=Path)
+    parser.add_argument('--verified-facing-weight', type=float, default=0.)
+    parser.add_argument('--side-corruption-probability', type=float, default=0.)
     parser.add_argument('--rotation-probability', type=float, default=.5)
     parser.add_argument('--feature-jitter-pixels', type=float, default=1.5)
     parser.add_argument('--camera-dropout', type=float, default=.05)
@@ -86,6 +91,13 @@ def parse_args():
     if not 0. <= args.center_view_probability <= 1. or (
             args.center_view_probability and not args.center_view_manifest):
         parser.error('A probability in [0, 1] and audited TRAIN manifest are required for center moves')
+    if (not math.isfinite(args.verified_facing_weight) or args.verified_facing_weight < 0. or
+            not 0. <= args.side_corruption_probability <= 1.):
+        parser.error('Invalid heading weight or side-view corruption probability')
+    if (args.verified_facing_weight or args.side_corruption_probability) and not args.heading_evidence:
+        parser.error('These heading options require a TRAIN evidence manifest')
+    if args.heading_evidence and not (args.init_checkpoint or args.resume):
+        parser.error('Heading-only training requires trained initialization or a matching resume')
     if args.annotation_revision and not (args.init_checkpoint or args.resume):
         parser.error('An annotation revision requires a trained initialization or resume')
     if args.resume is not None:
@@ -137,12 +149,14 @@ def configure_tensor_sharing(_worker=None):
 
 
 def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary,
-                  history, train_seconds=None, facing_by_token=None, center_views=None):
+                  history, train_seconds=None, facing_by_token=None, center_views=None, heading_data=None):
     started = monotonic()
     model.train(training)
+    if training and heading_data:
+        heading_train_mode(model)
     limit = args.max_train_batches if training else args.max_val_batches
     component_names = ('objectness', 'center_classification', 'heavy_classification',
-                       'regression', 'quality', 'heading_axis', 'heading_bin', 'facing_margin')
+                       'regression', 'quality', 'heading_axis', 'heading_bin', 'facing_margin', 'verified_facing')
     totals = torch.zeros(4 + len(component_names), device=device, dtype=torch.float64)
     predictions = []
     phase = 'near24 train' if training else 'near24 validation'
@@ -153,6 +167,7 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
     val_estimate = sum(prior_val) / len(prior_val) if prior_val else None
     last_report = started
     center_rng = random.Random(f'{args.seed}:{epoch}:{dist.get_rank() if dist.is_initialized() else 0}')
+    weather_rng = random.Random(f'weather:{args.seed}:{epoch}:{dist.get_rank() if dist.is_initialized() else 0}')
     axial = ((-1, 0), (1, 0), (0, -1), (0, 1))
     for batch_number, (images, boxes, tokens) in enumerate(islice(loader, limit), 1):
         rotation = 0
@@ -160,6 +175,15 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             rotation = random.choice(ROTATION_ANGLES)
             boxes = [rotate_boxes(box, rotation) for box in boxes]
         images = images.to(device, non_blocking=True)
+        priority = None
+        if training and heading_data:
+            priorities, side_views = heading_data
+            if args.side_corruption_probability:
+                corrupt_side_views(images, tokens, side_views, weather_rng, args.side_corruption_probability)
+            if args.verified_facing_weight:
+                priority = [priorities.get(token) for token in tokens]
+                if all(weight is None for weight in priority):
+                    priority = None
         facing = [facing_by_token.get(token) for token in tokens] if facing_by_token else []
         if all(weight is None for weight in facing):
             facing = None
@@ -168,7 +192,7 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             moves = [{index: center_rng.choice(axial) for index in center_views.get(token, ())
                       if center_rng.random() < args.center_view_probability} for token in tokens]
         targets = make_targets(boxes, cfg, device, return_class_ids=True, facing_weights=facing,
-                               center_neighbors=moves)
+                               center_neighbors=moves, facing_priority=priority)
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
@@ -176,7 +200,8 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
                 outputs = (wrapped(images, rotation, args.feature_jitter_pixels, args.camera_dropout)
                            if training else model(images))
             loss, parts = near24_loss(outputs, targets, cfg, args.facing_margin_weight if training else 0.,
-                                      args.heavy_objectness_multiplier if training else 1.)
+                                      args.heavy_objectness_multiplier if training else 1.,
+                                      args.verified_facing_weight if training else 0.)
         if not torch.isfinite(loss):
             raise FloatingPointError(f'Nonfinite {phase} loss')
         if training:
@@ -252,6 +277,8 @@ def train(args, rank, world, local, device):
     partial = args.max_train_batches is not None or args.max_val_batches is not None
     center_views = (center_view_indices(args.center_view_manifest, dataset_train, provenance)
                     if args.center_view_manifest else None)
+    heading_data = (load_heading_evidence(args.heading_evidence, dataset_train, provenance)
+                    if args.heading_evidence else None)
     schedule = {key: getattr(args, key) for key in (
         'epochs', 'batch_size', 'lr', 'encoder_lr_mult', 'rotation_probability', 'feature_jitter_pixels',
         'camera_dropout', 'seed', 'amp', 'workers', 'max_train_batches', 'max_val_batches')}
@@ -265,6 +292,10 @@ def train(args, rank, world, local, device):
     if args.center_view_manifest:
         schedule['center_view_manifest_sha256'] = sha256(args.center_view_manifest)
         schedule['center_view_probability'] = args.center_view_probability
+    if heading_data:
+        schedule.update(heading_evidence_sha256=sha256(args.heading_evidence),
+                        verified_facing_weight=args.verified_facing_weight,
+                        side_corruption_probability=args.side_corruption_probability)
     resumed = torch.load(args.resume, map_location='cpu', weights_only=True) if args.resume else None
     warm = torch.load(args.init_checkpoint, map_location='cpu', weights_only=True) if args.init_checkpoint else None
     revision = None
@@ -307,12 +338,18 @@ def train(args, rank, world, local, device):
     elif warm is not None:
         model.load_state_dict(warm['model'], strict=True)
         del warm
+    if heading_data:
+        freeze_for_heading(model)
     wrapped = (DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None,
                                        broadcast_buffers=False) if world > 1 else model)
-    optimizer = torch.optim.AdamW([
+    groups = [
         dict(params=model.image_encoder.parameters(), lr=args.lr * args.encoder_lr_mult),
         dict(params=model.head.parameters(), lr=args.lr),
-    ], weight_decay=.01)
+    ]
+    if heading_data:
+        groups = [dict(params=[parameter for parameter in model.parameters() if parameter.requires_grad],
+                       lr=args.lr)]
+    optimizer = torch.optim.AdamW(groups, weight_decay=.01)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * .005)
     scaler = create_grad_scaler(args.amp and device.type == 'cuda')
     first, best, history = 1, (-1., -1.), []
@@ -323,7 +360,10 @@ def train(args, rank, world, local, device):
         first, best, history = resumed['epoch'] + 1, tuple(resumed['best']), resumed['history']
         del resumed
     sampler_class = DiverseNear24Sampler if args.diverse_heavy_sampling else TrackBalancedSampler
-    sampler = sampler_class(dataset_train, seed=args.seed, rank=rank, world_size=world)
+    if heading_data:
+        sampler = HeadingViewSampler(dataset_train, heading_data[0], args.seed, rank, world)
+    else:
+        sampler = sampler_class(dataset_train, seed=args.seed, rank=rank, world_size=world)
     train_generator = torch.Generator()
     options = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_samples,
                    pin_memory=device.type == 'cuda', worker_init_fn=configure_tensor_sharing)
@@ -352,6 +392,9 @@ def train(args, rank, world, local, device):
         if center_views:
             print(f'Center views: {sum(map(len, center_views.values()))} eligible boxes '
                   f'at probability {args.center_view_probability:.2f}', flush=True)
+        if heading_data:
+            print(f'Heading-only fine-tune with {len(heading_data[0])} corroborated TRAIN frames '
+                  f'and {len(heading_data[1])} close side-view frames', flush=True)
     for epoch in range(first, args.epochs + 1):
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
@@ -362,7 +405,8 @@ def train(args, rank, world, local, device):
         sampler.set_epoch(epoch - 1)
         train_stats, _ = epoch_batches(model, wrapped, train_loader, cfg, optimizer, scaler,
                                        device, args, True, epoch, primary, history,
-                                       facing_by_token=facing_by_token, center_views=center_views)
+                                       facing_by_token=facing_by_token, center_views=center_views,
+                                       heading_data=heading_data)
         if train_stats['steps'] == 0:
             raise FloatingPointError('No optimizer updates this epoch')
         val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,
@@ -385,7 +429,9 @@ def train(args, rank, world, local, device):
         report = evaluate_near24(predictions, truth, [validation_keys[i] for i in indices], training_keys)
         if center_views:
             report['center_precision_sweep'] = center_precision_sweep(predictions, truth)
-        key = selection_key(report)
+        if heading_data:
+            report['close_side_heading'] = heading_view_report(predictions, truth)
+        key = focused_selection(report) if heading_data else selection_key(report)
         row = dict(epoch=epoch, train=train_stats, validation=val_stats, selection=key, metrics=report)
         history.append(row)
         state = dict(base, epoch=epoch, model=model.state_dict(), validation=report)
@@ -407,6 +453,10 @@ def train(args, rank, world, local, device):
                   f'remaining training {duration(remaining)}')
         write_report(args.out, history, live=status if epoch < args.epochs else None)
         print(status, flush=True)
+        if heading_data:
+            cars = report['close_side_heading']['car']
+            print(f'  Close-side cars | heading within 30° {cars["directed_hits"]}/{cars["gt_count"]} labels | '
+                  f'front/back flips {cars["flip_count"]}/{cars["matched_count"]} matches', flush=True)
         detection = report['center24']['detection']
         ap = detection.get('tight_macro_AP_by_distance', {})
         joint = report['center24']['joint']['macro_joint_F1']

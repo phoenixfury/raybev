@@ -34,6 +34,8 @@ def checked_revision(path, provenance):
 
 def revised_config(cfg, checkpoint, provenance, revision):
     """Check the old data contract and retain the checkpoint's metric size decoding."""
+    if checkpoint['provenance'] == provenance:
+        return replace(cfg, size_reference=tuple(checkpoint['config']['size_reference'])).validate()
     expected = dict(provenance)
     expected.pop('near24_revision_sha256', None)
     expected['train_annotations_sha256'] = revision['source_train_annotations_sha256']
