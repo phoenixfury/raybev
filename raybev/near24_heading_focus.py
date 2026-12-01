@@ -148,12 +148,15 @@ def close_side_mask(boxes):
     return (radius <= 12.) & (aspect <= math.cos(math.radians(40.)))
 
 
-def heading_view_report(predictions, truth):
+def heading_view_report(predictions, truth, eligible=None):
     classes = {name: {'gt': 0, 'yaw': []} for name in VEHICLES}
-    for predictions_frame, truth_frame in zip(predictions, truth):
+    for i, (predictions_frame, truth_frame) in enumerate(zip(predictions, truth)):
         ps = predictions_frame[_range(predictions_frame, -1., 24.)]
-        gs = truth_frame[_range(truth_frame, -1., 24.)]
+        in_range = _range(truth_frame, -1., 24.)
+        gs = truth_frame[in_range]
         side = close_side_mask(gs)
+        if eligible is not None:
+            side &= eligible[i][in_range]
         for box in gs[side]:
             name = CLASSES[int(box[7])]
             if name in classes:

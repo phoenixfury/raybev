@@ -175,6 +175,7 @@ class Near24Head(nn.Module):
         self.classification = _plain_separable(32, 32)
         self.geometry = _plain_separable(32, 32)
         self.heading_features = _plain_separable(32, 32)
+        self.camera_heading_projection = None
         self.predict = nn.ModuleDict({name: nn.Conv2d(32, count, 1) for name, count in OUTPUT_CHANNELS.items()})
         for layer in self.predict.values():
             nn.init.normal_(layer.weight, std=.001)
@@ -184,7 +185,7 @@ class Near24Head(nn.Module):
             self.predict['axis'].bias[1] = 1.
         fix_batchnorm_statistics(self)
 
-    def forward(self, bev):
+    def forward(self, bev, camera_body_views=None):
         fine = self.fine(bev)
         s2 = self.down2(fine)
         s4 = self.down4(s2)
@@ -195,8 +196,33 @@ class Near24Head(nn.Module):
         cls = self.classification(shared)
         box = self.geometry(shared)
         heading = self.heading_features(shared)
-        sources = (cls, box, box, box, heading, box, heading, cls)
+        facing = heading
+        if camera_body_views is not None:
+            cues = [self.camera_heading_projection(view) for view in camera_body_views]
+            facing = torch.cat((heading, *cues), dim=1)
+        sources = (cls, box, box, box, heading, box, facing, cls)
         return tuple(self.predict[name](features) for name, features in zip(OUTPUT_CHANNELS, sources))
+
+    def forward_lift(self, lift, features):
+        if self.camera_heading_projection is None:
+            return self(lift(features))
+        return self(*lift(features, camera_body_views=True))
+
+    @torch.no_grad()
+    def enable_camera_heading_probe(self, seed):
+        """Enable an untrained fixed-shape path for compiler and board tests."""
+        original = self.predict['front']
+        channels_per_view = 4
+        # Each body-plane view uses the original C32 image features.
+        projection = nn.Conv2d(original.in_channels, channels_per_view, 1, bias=False).to(original.weight)
+        self.camera_heading_projection = projection
+        front = nn.Conv2d(original.in_channels + 4 * channels_per_view, original.out_channels, 1).to(original.weight)
+        front.weight[:, :original.in_channels].copy_(original.weight)
+        front.bias.copy_(original.bias)
+        # With nonzero probe weights the compiler must keep the new path.
+        generator = torch.Generator(device=front.weight.device).manual_seed(seed)
+        front.weight[:, original.in_channels:].normal_(std=.08, generator=generator)
+        self.predict['front'] = front
 
 
 class Near24Network(nn.Module):
@@ -230,8 +256,11 @@ class Near24Network(nn.Module):
             raise ValueError('Metric rotation is a training augmentation')
         lift = self.rotated[str(rotation)] if rotation else self.lift
         with torch.autocast(device_type=features.device.type, enabled=False):
-            bev = lift(features.float())
-        return self.head(bev)
+            if self.head.camera_heading_projection is None:
+                inputs = (lift(features.float()),)
+            else:
+                inputs = lift(features.float(), camera_body_views=True)
+        return self.head(*inputs)
 
 
 class Near24Export(nn.Module):
@@ -245,7 +274,7 @@ class Near24Export(nn.Module):
 
     def forward(self, image_F, image_R, image_SL, image_SR):
         features = [self.image_encoder(image) for image in (image_F, image_R, image_SL, image_SR)]
-        return self.head(self.lift(features))
+        return self.head.forward_lift(self.lift, features)
 
 
 def assemble_outputs(outputs):
@@ -266,11 +295,12 @@ def _balanced_vehicle_ranking(logits, classes, denominator):
 
 
 def near24_loss(outputs, targets, cfg, facing_margin_weight=0., heavy_objectness_multiplier=1.,
-                verified_facing_weight=0.):
+                verified_facing_weight=0., verified_axis=False, verified_ungated=False):
     return detection_loss(assemble_outputs(outputs), targets, cfg=cfg, xy_loss_beta_m=.10,
                           vehicle_rank_loss=_balanced_vehicle_ranking, facing_margin_weight=facing_margin_weight,
                           heavy_objectness_multiplier=heavy_objectness_multiplier,
-                          verified_facing_weight=verified_facing_weight)
+                          verified_facing_weight=verified_facing_weight, verified_axis=verified_axis,
+                          verified_ungated=verified_ungated)
 
 
 def decode_near24(outputs, cfg, score_floor=.01):

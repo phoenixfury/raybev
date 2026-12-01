@@ -157,6 +157,8 @@ def main():
     model_args.add_argument('--checkpoint', type=Path)
     model_args.add_argument('--probe-backbone', choices=BACKBONES, help='Build exact topology for pretraining compile smoke')
     parser.add_argument('--allow-smoke-checkpoint', action='store_true')
+    parser.add_argument('--probe-camera-heading', action='store_true',
+                        help='Export an untrained per-camera heading path on the fixed checkpoint')
     parser.add_argument('--backbone-weights', type=Path, help='Optional local weights for a topology probe')
     parser.add_argument('--resolution', type=float, choices=(.20, .25), help='Topology probe only')
     for name in ('root', 'train-ann', 'val-ann', 'source-calibration', 'canonical-calibration', 'output'):
@@ -168,6 +170,8 @@ def main():
     args = parser.parse_args()
     if args.output.exists():
         parser.error('Choose a new export directory')
+    if args.probe_camera_heading and args.checkpoint is None:
+        parser.error('The camera-heading probe requires the trained reference checkpoint')
     if not 1 <= args.parity_frames_per_split <= min(args.calibration_frames, args.holdout_frames):
         parser.error('Require FP32 parity feeds from both TRAIN and VAL')
     torch.set_num_threads(2)
@@ -209,6 +213,17 @@ def main():
                            args.parity_frames_per_split, args.seed + 1),
     }
     graph = args.output / 'network.onnx'
+    if args.probe_camera_heading:
+        with torch.inference_mode():
+            original = model(pairs['val'][0][0])
+        model.head.enable_camera_heading_probe(args.seed)
+        with torch.inference_mode():
+            prototype = model(pairs['val'][0][0])
+        for name, before, after in zip(OUTPUT_CHANNELS, original, prototype):
+            if name != 'front':
+                torch.testing.assert_close(before, after, atol=0, rtol=0)
+        if torch.equal(original[6], prototype[6]):
+            raise RuntimeError('The new camera path must affect front logits in the preflight graph')
     packed = Near24Export(model, args.canonical_calibration).eval()
     with np.load(pairs['train'][0][1]) as example:
         sample = tuple(torch.from_numpy(example[name]) for name in INPUT_NAMES)
@@ -228,6 +243,9 @@ def main():
         data_manifests={name: sha256(args.output / name / 'manifest.json') for name in ('calibration', 'holdout')},
         board_executed=False, detection_accuracy_qualified=False,
     )
+    if args.probe_camera_heading:
+        metadata.update(trained=False, topology_probe='camera_heading_body_plane_v1',
+                        reference_nonfront_fp32_identical=True)
     (args.output / 'export_report.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print(f'Exported {model.cfg.backbone}, {model.cfg.bev_height}×{model.cfg.bev_width}, '
           f'{graph_info["nodes"]} ONNX nodes. FP32 parity passed on {len(parity)} frames.')

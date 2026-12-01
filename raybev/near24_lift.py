@@ -57,7 +57,7 @@ class ReferenceLift(nn.Module):
         self.register_buffer('weights', weights, persistent=False)
         self.register_buffer('geometry', geometry, persistent=False)
 
-    def forward(self, features):
+    def forward(self, features, camera_body_views=False):
         batch = features.shape[0]
         planes = []
         for plane in range(len(self.grid)):
@@ -66,8 +66,11 @@ class ReferenceLift(nn.Module):
                 grid = self.grid[plane, camera][None].expand(batch, -1, -1, -1)
                 value = F.grid_sample(features[:, camera], grid, align_corners=False)
                 contributions.append(value * self.weights[plane, camera])
+            if camera_body_views and plane == 1:
+                body_views = tuple(contributions)
             planes.append(_sum_views(contributions))
-        return torch.cat((*planes, self.geometry.expand(batch, -1, -1, -1)), 1)
+        bev = torch.cat((*planes, self.geometry.expand(batch, -1, -1, -1)), 1)
+        return (bev, body_views) if camera_body_views else bev
 
 
 def _sum_views(views):
@@ -111,7 +114,7 @@ class PackedLift(nn.Module):
         self.register_buffer('corner_sum', combine, persistent=False)
         self.register_buffer('seed_zero', torch.zeros(4, 4 * channels, 1, 1), persistent=False)
 
-    def forward(self, features):
+    def forward(self, features, camera_body_views=False):
         batch = features[0].shape[0]
         channels = self.cfg.feature_channels
         h, w = self.cfg.bev_height, self.cfg.bev_width
@@ -130,6 +133,9 @@ class PackedLift(nn.Module):
                 seed = getattr(self, f'weights_{key}') + F.conv2d(selected, self.seed_zero)
                 weights = F.conv2d(seed, self.corner_repeat)
                 views.append(F.conv2d(selected * weights, self.corner_sum))
+            if camera_body_views and plane == 1:
+                body_views = tuple(views)
             planes.append(_sum_views(views))
         geometry = self.geometry if torch.onnx.is_in_onnx_export() else self.geometry.expand(batch, -1, -1, -1)
-        return torch.cat((*planes, geometry), 1)
+        bev = torch.cat((*planes, geometry), 1)
+        return (bev, body_views) if camera_body_views else bev

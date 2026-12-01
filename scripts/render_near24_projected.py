@@ -22,6 +22,7 @@ from raybev.canonical_warp import build_fisheye_maps
 from raybev.config import CLASSES
 from raybev.geometry import load_cameras, project_fisheye
 from raybev.near24 import decode_near24, load_checkpoint
+from raybev.near24_appearance import Near24AppearanceHeading
 from raybev.near24_lift import ReferenceLift
 from raybev.near24_refinement import Near24Refiner, apply_profile
 from raybev.preprocessing import normalize_imagenet, resize_camera_image
@@ -238,9 +239,11 @@ def main():
     parser.add_argument('--fps', type=float, required=True)
     parser.add_argument('--shard', type=int, default=0)
     parser.add_argument('--shards', type=int, default=1)
+    parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--limit', type=int)
     parser.add_argument('--refinement-profile', type=Path)
+    parser.add_argument('--appearance-heading', type=Path, help='Offline camera-crop heading checkpoint')
     args = parser.parse_args()
     if not 0 <= args.shard < args.shards or args.output.exists():
         parser.error('Choose a valid shard and new output')
@@ -250,6 +253,7 @@ def main():
     tracker = Near24Refiner() if profile else None
     torch.set_num_threads(args.threads)
     cv2.setNumThreads(1)
+    appearance = Near24AppearanceHeading(args.appearance_heading, args.device) if args.appearance_heading else None
     source = args.checkpoint.parent / 'source_calibration.json'
     canonical = args.checkpoint.parent / 'canonical_calibration.json'
     model, state = load_checkpoint(args.checkpoint, canonical)
@@ -257,6 +261,7 @@ def main():
         frames, cameras, maps, transform = validation_frames(args, model, state, source, canonical)
     else:
         frames, cameras, maps, transform = bag_frames(args, model, canonical)
+    model.to(args.device)
     tiles = np.array_split(np.arange(len(frames)), args.shards)[args.shard][:args.limit]
     if tracker:
         poses = (validation_poses(args.val_ann, transform) if args.val_ann
@@ -273,17 +278,21 @@ def main():
         for count, index in enumerate(tiles, 1):
             frame = frames[index]
             native, inputs = read_images(frame.images, cameras, maps, model.cfg)
-            predictions = decode_near24(model(inputs), model.cfg,
-                                        score_floor=.01 if tracker else args.score)[0].numpy()
+            predictions = decode_near24(model(inputs.to(args.device)), model.cfg,
+                                        score_floor=.01 if tracker else args.score)[0].cpu().numpy()
             if tracker:
                 row = poses[index]
                 evidence = tracker.update(predictions, row['sequence'], row['time_ns'], row['pose'])
                 predictions = apply_profile(predictions, evidence, profile)
                 predictions = predictions[predictions[:, 8] >= args.score]
+            if appearance:
+                predictions = appearance.refine(predictions, frame.images, cameras)
             dataset_label = 'Pinned validation' if args.val_ann else 'November 27 drive'
             title = f'{dataset_label}  |  Epoch {state["epoch"]} control  |  {index+1}/{len(frames)}  |  {frame.caption}'
             legend = 'Gray: ground truth  |  ' if args.val_ann else ''
             label = 'Refined predictions' if tracker else f'Yellow: predictions >= {args.score:.2f}'
+            if appearance:
+                label += '  |  Camera-crop heading'
             canvas = render_frame(frame, native, cameras, predictions, transform, title, legend + label)
             encoder.stdin.write(canvas.tobytes())
             if count % 25 == 0 or count == len(tiles):

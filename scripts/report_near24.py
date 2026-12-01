@@ -62,6 +62,11 @@ def write_report(run, history, live=None):
         return sum(known) / len(known) if known else None
 
     sections = [
+        chart('Car heading polarity (%)',
+              'The forward and backward groups each use cars within 45° of that ego direction. Accuracy uses cars with a matched center within 50 cm.', [
+                  (name.capitalize(), points(lambda row: center(row).get('car_longitudinal_heading', {})
+                                             .get(name, {}).get('polarity_accuracy'), 100))
+                  for name in ('forward', 'backward')]),
         chart('Detection AP (%)', 'Precision–recall score averaged across classes. A match needs the right class and a center within the indicated distance. Higher is better.', [
             (f'{distance} m', points(lambda row: ap_at(row, distance), 100))
             for distance in ('0.25', '0.5')]),
@@ -74,8 +79,6 @@ def write_report(run, history, live=None):
         chart('Epoch time (minutes)', 'Wall-clock time spent in each phase.', [
             ('Train', points(lambda row: row['train'].get('seconds'), 1/60)),
             ('Validation', points(lambda row: row['validation'].get('seconds'), 1/60))]),
-        chart('Peak GPU memory (GiB)', 'Peak allocated CUDA memory on rank 0 during the epoch.', [
-            ('Rank 0', points(lambda row: row['validation'].get('rank0_peak_gpu_gib')))]),
         chart('Skipped optimizer updates', 'AMP skipped these updates after detecting gradient overflow. Counts cover all ranks.', [
             ('Skipped updates', points(lambda row: row['train'].get('skipped_amp_steps')))]),
         chart('Loss', 'Optimization objective. Use the detection and pose metrics to judge accuracy.', [

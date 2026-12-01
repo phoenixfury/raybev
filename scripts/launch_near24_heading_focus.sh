@@ -23,10 +23,12 @@ export EPOCHS="${EPOCHS:-6}" LR="${LR:-0.00005}" BATCH_SIZE="${BATCH_SIZE:-8}" S
 export BACKBONE=yolox_tiny RESOLUTION=0.20
 if [[ -z "${RESUME:-}" ]]; then
     actual="$(sha256sum -- "$INIT_CHECKPOINT")"
-    if [[ "${actual%% *}" != a214b27abadd407d15ca141c8c17d5a97ecbd280bf0042de86035bf8fb3fac7c ]]; then
-        echo 'Use the selected epoch-1 checkpoint from near24_center_views/control.' >&2
-        exit 1
-    fi
+    case "${actual%% *}" in
+        a214b27abadd407d15ca141c8c17d5a97ecbd280bf0042de86035bf8fb3fac7c|f08d9efc4cc6053f314308935372d7097bfe5e44782236a30e3362c1dd6a58a0) ;;
+        *)
+        echo 'Use the selected center-views or heading fine-tune control checkpoint.' >&2
+        exit 1 ;;
+    esac
 fi
 exec bash scripts/launch_near24.sh "$@" --annotation-revision "${ANNOTATION_REVISION:-$data/revision.json}" \
     --diverse-heavy-sampling --heading-evidence "$manifest" --verified-facing-weight "$facing" \

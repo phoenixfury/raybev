@@ -334,7 +334,7 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
 
 def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
                    xy_loss_beta_m=None, vehicle_rank_loss=None, facing_margin_weight=0.,
-                   heavy_objectness_multiplier=1., verified_facing_weight=0.):
+                   heavy_objectness_multiplier=1., verified_facing_weight=0., verified_axis=False, verified_ungated=False):
     cfg = ModelConfig() if cfg is None else cfg
     heat_logits, reg_pred = (v.float() for v in output[:2])
     heat_target, reg_target, reg_mask = targets[:3]
@@ -413,6 +413,15 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
                 reliable_axis = agreement.abs() >= math.cos(math.radians(35.))
                 verified_facing = (F.softplus(-2. * signed_margin) * reliable_axis *
                                    heading_weights * priority).sum() / count
+                if verified_ungated:
+                    verified_weights = heading_weights * priority
+                    signed_target = (heading_logits * truth[:,6:8]).sum(dim=1)
+                    verified_facing = (F.softplus(-2. * signed_target) * verified_weights).sum()
+                    verified_facing = verified_facing / verified_weights.sum().clamp_min(1.)
+                if verified_axis:
+                    target_axis = torch.stack(((2 * yaw).sin(), (2 * yaw).cos()), dim=1)
+                    axis_error = F.smooth_l1_loss(yaw_prediction, target_axis, reduction='none').sum(1)
+                    verified_facing = verified_facing + (axis_error * heading_weights * priority).sum() / count
                 heading_loss = heading_loss + verified_facing_weight * verified_facing
             truth=torch.cat((truth[:,:6],torch.stack(((2*yaw).sin(),(2*yaw).cos()),dim=1)),dim=1)
         else:

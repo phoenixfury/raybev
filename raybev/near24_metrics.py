@@ -186,6 +186,31 @@ def _ap(predictions, truth):
     return result
 
 
+def _car_longitudinal_heading(predictions, truth, matches):
+    """Measure ego-forward and ego-backward cars separately after center matching."""
+    rows = {name: dict(labels=0, matches=0, correct_polarity=0, within_30=0)
+            for name in ('forward', 'backward')}
+    minimum_alignment = math.cos(math.pi / 4)
+    for ps, gs, pairs in zip(predictions, truth, matches):
+        along_ego = np.cos(gs[:, 6])
+        for name, sign in (('forward', 1), ('backward', -1)):
+            row = rows[name]
+            group = (gs[:, 7] == 0) & (sign * along_ego >= minimum_alignment)
+            row['labels'] += int(group.sum())
+            for detection, target in pairs.items():
+                if not group[target]:
+                    continue
+                yaw = float(ps[detection, 6])
+                row['matches'] += 1
+                row['correct_polarity'] += int(sign * math.cos(yaw) > 0.)
+                row['within_30'] += int(math.cos(yaw - gs[target, 6]) >= math.cos(math.pi / 6))
+    for row in rows.values():
+        row['polarity_accuracy'] = (row['correct_polarity'] / row['matches']
+                                    if row['matches'] else None)
+        row['heading_recall_within_30'] = (row['within_30'] / row['labels'] if row['labels'] else None)
+    return rows
+
+
 def evaluate_near24(predictions, truth, keys=None, training_keys=None):
     """Match once before radius/identity slicing for joint scores and confusion."""
     if len(predictions) != len(truth) or not len(truth):
@@ -221,6 +246,7 @@ def evaluate_near24(predictions, truth, keys=None, training_keys=None):
             confusion[int(gs[gt, 7]), int(ps[pred, 7])] += 1
     report['center24']['geometry_matched_confusion'] = dict(
         classes=CLASSES, counts_gt_rows_prediction_columns=confusion.tolist())
+    report['center24']['car_longitudinal_heading'] = _car_longitudinal_heading(predictions, truth, matches)
     return report
 
 
