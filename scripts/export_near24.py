@@ -16,7 +16,7 @@ import onnxruntime as ort
 import torch
 
 from raybev.config import CLASSES
-from raybev.near24 import (ARCHITECTURE, BACKBONES, INPUT_NAMES, OUTPUT_CHANNELS, Near24Config,
+from raybev.near24 import (ARCHITECTURE, CAMERA_FRONT_ARCHITECTURE, BACKBONES, INPUT_NAMES, OUTPUT_CHANNELS, Near24Config,
                            Near24Export, Near24Network, canonical_bgr, load_checkpoint)
 from raybev.near24_metrics import track_keys
 from raybev.rosa_dataset import RosaCombinedDataset
@@ -214,6 +214,8 @@ def main():
     }
     graph = args.output / 'network.onnx'
     if args.probe_camera_heading:
+        if state['architecture'] != ARCHITECTURE:
+            parser.error('Use the original heading topology for the camera-heading probe')
         with torch.inference_mode():
             original = model(pairs['val'][0][0])
         model.head.enable_camera_heading_probe(args.seed)
@@ -233,7 +235,7 @@ def main():
     graph_info, protected, heading_precision = finalize_graph(graph, model.cfg)
     parity = check_parity(graph, model, packed, pairs)
     metadata = dict(
-        contract=CONTRACT, architecture=ARCHITECTURE, classes=CLASSES, trained=bool(state and not state['partial_smoke_only']),
+        contract=CONTRACT, architecture=state['architecture'] if state else ARCHITECTURE, classes=CLASSES, trained=bool(state and not state['partial_smoke_only']),
         config=asdict(model.cfg), checkpoint_sha256=sha256(args.checkpoint) if args.checkpoint else None,
         provenance=provenance, input_names=INPUT_NAMES, input_shape=[1, 3, 640, 800], input_dtype='float32',
         output_names=list(OUTPUT_CHANNELS), output_channels=OUTPUT_CHANNELS, output_semantics=OUTPUT_SEMANTICS,
@@ -244,7 +246,7 @@ def main():
         board_executed=False, detection_accuracy_qualified=False,
     )
     if args.probe_camera_heading:
-        metadata.update(trained=False, topology_probe='camera_heading_body_plane_v1',
+        metadata.update(trained=False, architecture=CAMERA_FRONT_ARCHITECTURE, topology_probe='camera_heading_body_plane_v1',
                         reference_nonfront_fp32_identical=True)
     (args.output / 'export_report.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print(f'Exported {model.cfg.backbone}, {model.cfg.bev_height}×{model.cfg.bev_width}, '

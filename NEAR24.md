@@ -197,46 +197,13 @@ For an existing run, render its saved metrics with
 `python scripts/report_near24.py /path/to/run`. Runtime metrics are available
 for runs that recorded phase time.
 
-## Facing fine-tuning experiment
-
-Both arms start from the pinned YOLOX-Tiny epoch-20 weights with a fresh
-optimizer and cosine schedule. Defaults are six epochs, batch eight per GPU,
-two GPUs and a starting head learning rate of 0.00005. The facing arm keeps
-the existing front-vector regression and adds a weighted penalty when the
-front vector points the wrong way or has a weak projection onto the predicted
-axis. This penalty uses axes within 45° of the labeled axis and sends no
-gradient through the axis used as its reference. The graph and decoder stay
-the same. Validation uses the original loss in both arms.
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1 ROOT=/path/to/native/camera/dataset bash scripts/launch_near24_facing.sh control
-CUDA_VISIBLE_DEVICES=0,1 ROOT=/path/to/native/camera/dataset bash scripts/launch_near24_facing.sh facing
-python scripts/compare_near24_facing.py work_dirs/near24_facing_control work_dirs/near24_facing_facing
-```
-
-Run the two commands sequentially if they share GPUs. Change batch size,
-epoch count, seed, or learning rate identically in both arms. The launcher
-accepts `DRY_RUN=1`, `INIT_CHECKPOINT`, `OUT`, and `RESUME`. The existing
-training dashboard is produced in each output directory.
-
-The comparison uses the same final epoch in both arms. Advance the facing
-candidate to TIDL validation if car heading flips fall by at least two
-percentage points, full-pose car hits increase at 20–24 m, and car recall at
-50 cm and class-average joint F1 each fall by at most one percentage point.
-Review the validation history alongside this comparison.
-
-For annotation review, use `scripts/audit_heading_heavy_data.py` with
-`--near24-annotations work_dirs/near24_annotations`. It records world-frame
-heading discontinuity candidates with sequence, track and frame tokens.
-These candidates can include identity switches and need visual review.
-
 ## How to directly build after training
 
 ```
 cd /home/mostafa/mmdetection3d/projects/raybev_lite
 set -euo pipefail
 
-RUN="$PWD/work_dirs/near24_control_continue"
+RUN="$PWD/work_dirs/near24_fresh_heading/control"
 ROOT="$PWD/../../data/Custom/combined_bags_camera_ray_dedup_v2"
 LABELS="$PWD/work_dirs/near24_annotations"
 OUT="$RUN/tidl_$(date +%Y%m%d_%H%M%S)"
@@ -249,9 +216,9 @@ SDK_RTOS="$BACKPORT/ti-processor-sdk-rtos-j784s4-evm-09_01_00_06"
 
 # Export ONNX and prepare fresh calibration and holdout inputs.
 "$PY" scripts/export_near24.py \
-  --checkpoint "$RUN/best_reliable.pt" \
+  --checkpoint "$RUN/last.pt" \
   --root "$ROOT" \
-  --train-ann "$LABELS/fisheye3dod_infos_train.pkl" \
+  --train-ann "$PWD/work_dirs/near24_lidar_heading/revised/fisheye3dod_infos_train.pkl" \
   --val-ann "$LABELS/fisheye3dod_infos_val.pkl" \
   --source-calibration "$RUN/source_calibration.json" \
   --canonical-calibration "$RUN/canonical_calibration.json" \

@@ -6,13 +6,14 @@ import math
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
 
 from .detection import detection_scores, metric_to_cell
 from .near24 import assemble_outputs
 
 
-def load_polarity_targets(path, dataset, provenance, reference_sha):
+def load_polarity_targets(path, dataset, provenance, reference_sha, *, normalize=True):
     document = json.loads(path.read_text())
     hashes = ('train_annotations_sha256', 'source_calibration_sha256', 'canonical_calibration_sha256')
     if (document['version'] != 'near24_polarity_v1' or
@@ -44,6 +45,8 @@ def load_polarity_targets(path, dataset, provenance, reference_sha):
             mass[direction] += weight
     if not (mass[1] and mass[-1]):
         raise ValueError('Both longitudinal target groups are required')
+    if not normalize:
+        return dict(result)
     # Normalize on the epoch population rather than per mini-batch, where
     # the common sign would otherwise receive more updates when a sign is absent.
     balance = {-1: .5, 1: .5, 0: .25}
@@ -74,13 +77,14 @@ def _samples(boxes, tokens, manifest, cfg):
     return locations, values, visual_weights
 
 
-def polarity_loss(outputs, reference, boxes, tokens, manifest, cfg):
+def polarity_loss(outputs, reference, boxes, tokens, manifest, cfg, *, full_network=False, distributed_batch=False):
     """Directed BCE and refit guards. The loss has no inference-time inputs."""
     front = outputs[6].float()
     seed_front = reference[6].float()
     locations, yaw, weights = _samples(boxes, tokens, manifest, cfg)
     zero = front.sum() * 0.
     cue = guard = preserve = zero
+    guard_count = front.new_zeros(())
     if locations:
         b, row, col = torch.tensor(locations, device=front.device).unbind(1)
         axis = reference[4][b, :, row, col].float()
@@ -96,21 +100,33 @@ def polarity_loss(outputs, reference, boxes, tokens, manifest, cfg):
         weight = front.new_tensor(weights) * alignment
         cue = (weight * F.softplus(-signed_margin)).sum() / len(boxes)
         guard_mask = alignment & (seed_margin > 0)
+        guard_count = guard_mask.sum(dtype=front.dtype)
         guard = ((seed_margin.clamp(0., .65) - signed_margin).relu().square() * guard_mask).sum()
-        guard = guard / guard_mask.sum().clamp_min(1)
-        preserve = ((current-old).square().sum(1) * (weight == 0)).mean()
+        preserve = ((current-old).square().sum(1) * (weight == 0)).sum()
 
     # Hold the original detector and unsigned axis at labeled cells and at
     # the original detector's peaks. A small dense term guards new peaks.
     focus = detection_scores(assemble_outputs(reference), cfg).amax(1) >= .07
     if locations:
         focus[b, row, col] = True
-    den = focus.sum().clamp_min(1)
+    counts = torch.stack((guard_count, front.new_tensor(len(locations)), focus.sum(dtype=front.dtype)))
+    world = 1
+    if distributed_batch:
+        dist.all_reduce(counts)
+        world = dist.get_world_size()
+    # DDP averages gradients, so each rank contributes its loss sum scaled
+    # by the global count divided by the number of ranks.
+    guard_den, preserve_den, anchor_den = (counts.clamp_min(1) / world).unbind()
+    guard = guard / guard_den
+    preserve = preserve / preserve_den
     anchor = zero
     for i in (0, 1, 2, 3, 4, 5, 7):
         diff = F.smooth_l1_loss(outputs[i].float(), reference[i].float(), beta=.15, reduction='none').mean(1)
-        anchor = anchor + (diff * focus).sum() / den + .15 * diff.mean()
-    loss = cue + 3. * guard + .5 * preserve + 10. * anchor
+        anchor = anchor + (diff * focus).sum() / anchor_den + .15 * diff.mean()
+    if full_network:
+        loss = 2. * cue + 3. * guard + .5 * preserve + 4. * anchor
+    else:
+        loss = cue + 3. * guard + .5 * preserve + 10. * anchor
     return loss, {'polarity_visual': cue.detach(), 'polarity_guard': guard.detach(),
                   'polarity_other': preserve.detach(), 'polarity_detector_anchor': anchor.detach()}
 
@@ -156,7 +172,7 @@ def load_camera_polarity_views(path, targets):
     return dict(views)
 
 
-def camera_polarity_loss(features, head, tokens, views):
+def camera_polarity_loss(features, head, tokens, views, projection=None, *, distributed_batch=False):
     indices, grids, probabilities, weights = [], [], [], []
     for b, token in enumerate(tokens):
         for camera, grid, probability, weight in views.get(token, ()):
@@ -164,13 +180,95 @@ def camera_polarity_loss(features, head, tokens, views):
             grids.append(grid)
             probabilities.append(probability)
             weights.append(weight)
-    if not indices:
+    if indices:
+        grid = features.new_tensor(np.stack(grids), dtype=torch.float32)[:, None]
+        samples = F.grid_sample(features[indices].float(), grid, align_corners=False)[:, :, 0]
+    else:
         # All ranks run the training-only head even if this batch has no cue.
-        return head(features[0:1, :, 0, :5].float().flatten(1)).sum() * 0.
-    grid = features.new_tensor(np.stack(grids), dtype=torch.float32)[:, None]
-    samples = F.grid_sample(features[indices].float(), grid, align_corners=False)
+        samples = features[0:1, :, 0, :5].float()
+    if projection is not None:
+        # The same bias-free 1x1 projection feeds the exported camera branch.
+        # Linear projection commutes with the lift's weighted sampling.
+        samples = F.linear(samples.transpose(1, 2), projection.weight[:, :, 0, 0].float()).transpose(1, 2)
     logits = head(samples.flatten(1))
-    probability = logits.new_tensor(np.stack(probabilities))
-    weight = logits.new_tensor(np.stack(weights))
-    errors = F.binary_cross_entropy_with_logits(logits, probability, reduction='none')
-    return (errors * weight).sum() / weight.sum().clamp_min(.5)
+    if indices:
+        probability = logits.new_tensor(np.stack(probabilities))
+        weight = logits.new_tensor(np.stack(weights))
+        errors = F.binary_cross_entropy_with_logits(logits, probability, reduction='none')
+        loss = (errors * weight).sum()
+        weight_sum = weight.sum()
+    else:
+        loss = logits.sum() * 0.
+        weight_sum = logits.new_zeros(())
+    world = 1
+    if distributed_batch:
+        dist.all_reduce(weight_sum)
+        world = dist.get_world_size()
+    return loss / (weight_sum.clamp_min(.5) / world)
+
+
+def validate_camera_front_board_probe(result, reference_sha):
+    """Bind the native smoke result to the exact packaged topology."""
+    from .yolo26 import sha256
+
+    pins = {
+        'model_sha256': 'bb453954636634818decd17190d2d0bd9019fcf49f42f37cb7d0fcf1f71ebc7d',
+        'network_sha256': 'e32ad0779c8b98663dec5a588429cbdb81f46e0e689378946ae7443cd5ee3dc3',
+        'binding_sha256': '0be1270f14ce5b75f0e87775831189ca26ed170c21145744349946e1a21f6e7c',
+    }
+    if reference_sha != '0876fb3db96a1f9505f012ca5285393b5a38a5e5ca5029801030a482bc2df298':
+        raise ValueError('The camera-front probe must match its pinned reference')
+    manifest_path = result / 'probe_manifest.json'
+    summary_path = result / 'summary.json'
+    manifest = json.loads(manifest_path.read_text())
+    summary = json.loads(summary_path.read_text())
+    if (any(manifest.get(k) != value for k, value in pins.items())
+            or manifest.get('purpose') != 'pretraining_probe'
+            or manifest.get('output_hw') != [240, 240]
+            or [sample['file'] for sample in manifest.get('samples', ())] != ['0000.npz']
+            or not manifest.get('static_audit', {}).get('static_pass')
+            or summary.get('core') not in (1, 2, 3, 4)
+            or summary.get('native_tidl') is not True
+            or summary.get('frames') != len(manifest['samples'])
+            or summary.get('iterations_per_frame', 0) < 1
+            or not all(math.isfinite(summary.get(k, 0)) and summary[k] > 0 for k in ('mean_ms', 'p95_ms'))):
+        raise ValueError('Require successful native execution of the packaged camera-front probe')
+    from .near24 import OUTPUT_CHANNELS
+    for sample in manifest['samples']:
+        for name, channels in OUTPUT_CHANNELS.items():
+            path = result / sample['file'].split('.')[0] / f'{name}.bin'
+            values = np.fromfile(path, dtype='<f4')
+            if values.size != channels * 240 * 240 or not np.isfinite(values).all() or not values.any():
+                raise ValueError(f'Invalid native probe output {path}')
+    return {'manifest_sha256': sha256(manifest_path), 'summary_sha256': sha256(summary_path)}
+
+
+def freeze_for_camera_front(model):
+    """Keep the original front channels and all non-front weights fixed."""
+    model.requires_grad_(False)
+    head = model.head
+    weight = head.predict['front'].weight
+    weight.requires_grad_(True)
+    original_channels = weight.shape[1] - 4 * head.camera_heading_projection.out_channels
+
+    def keep_new_channels(gradient):
+        return torch.cat((torch.zeros_like(gradient[:, :original_channels]),
+                          gradient[:, original_channels:]), dim=1)
+
+    weight.register_hook(keep_new_channels)
+    head.camera_heading_projection.requires_grad_(True)
+    return [dict(params=head.camera_heading_projection.parameters()),
+            dict(params=[weight], weight_decay=0.)]
+
+
+@torch.no_grad()
+def verify_camera_front_frozen(model, reference):
+    """Check the frozen path and the original slice after loading and training."""
+    candidate = model.state_dict()
+    front_key = 'head.predict.front.weight'
+    for name, expected in reference.state_dict().items():
+        actual = candidate[name]
+        if name == front_key:
+            actual = actual[:, :expected.shape[1]]
+        if not torch.equal(actual, expected):
+            raise RuntimeError(f'Camera-front training changed frozen parameter {name}')

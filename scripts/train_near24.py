@@ -25,15 +25,18 @@ from torch.utils.data.distributed import DistributedSampler
 from raybev.canonical_warp import CANONICAL_WARP_VERSION
 from raybev.config import CLASSES
 from raybev.detection import make_targets
-from raybev.near24 import (ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Config, Near24Network,
+from raybev.near24 import (ARCHITECTURE, CAMERA_FRONT_ARCHITECTURE, BACKBONES, ROTATION_ANGLES, Near24Config, Near24Network,
                            decode_near24, load_checkpoint, near24_loss)
+from raybev.near24_fresh_heading import balanced_facing_weights, gt_center_heading_counts
 from raybev.near24_camera_teacher import camera_teacher_loss, load_camera_teacher
 from raybev.near24_heading_focus import (HeadingViewSampler, corrupt_side_views, focused_selection, freeze_for_heading,
                                          heading_modules, heading_train_mode, heading_view_report, load_heading_evidence)
 from raybev.near24_lift import rotate_boxes
 from raybev.near24_metrics import center_precision_sweep, evaluate_near24, footprint_boundary, selection_key, track_keys
 from raybev.near24_polarity import (camera_polarity_loss, load_camera_polarity_views,
-                                   load_polarity_targets, polarity_loss, polarity_trial_gates)
+                                   freeze_for_camera_front, load_polarity_targets, polarity_loss,
+                                   polarity_trial_gates, validate_camera_front_board_probe,
+                                   verify_camera_front_frozen)
 from raybev.near24_training import (DiverseNear24Sampler, TRAIN_STATISTICS, annotation_weights,
                                     center_view_indices, checked_revision, revised_config)
 from raybev.rosa_dataset import RosaCombinedDataset, collate_samples
@@ -56,6 +59,8 @@ def parse_args():
     initialization.add_argument('--init-checkpoint', type=Path, help='Load trained model weights with a fresh optimizer')
     initialization.add_argument('--resume', type=Path, help='Resume from last.pt in the same run directory')
     initialization.add_argument('--random-init', action='store_true', help='Explicit ablation or CPU smoke')
+    parser.add_argument('--resume-repartition', action='store_true',
+                        help='Resume camera-front training with a different rank count and the same global batch')
     parser.add_argument('--epochs', type=int, default=20)
     parser.add_argument('--batch-size', type=int, default=2, help='Batch per GPU')
     parser.add_argument('--workers', type=int, default=4)
@@ -76,6 +81,13 @@ def parse_args():
     parser.add_argument('--polarity-reference', type=Path)
     parser.add_argument('--polarity-baseline', type=Path)
     parser.add_argument('--polarity-camera-cues', action='store_true')
+    parser.add_argument('--fresh-heading-baseline', type=Path,
+                        help='Pinned validation baseline for a fresh camera-front detector')
+    parser.add_argument('--fresh-heading-targets', type=Path,
+                        help='Use appearance-corroborated TRAIN car direction labels and balance their loss')
+    parser.add_argument('--camera-front-full-network', action='store_true')
+    parser.add_argument('--camera-front-board-result', type=Path,
+                        help='Native result directory from the packaged per-camera front probe')
     parser.add_argument('--verified-facing-weight', type=float, default=0.)
     parser.add_argument('--side-corruption-probability', type=float, default=0.)
     parser.add_argument('--rotation-probability', type=float, default=.5)
@@ -115,20 +127,44 @@ def parse_args():
     if args.polarity_targets and (args.heading_evidence or args.center_view_manifest or args.rotation_probability
                                  or args.feature_jitter_pixels or args.camera_dropout):
         parser.error('Polarity retraining uses the same canonical inputs for the student and reference')
+    if args.camera_front_full_network and not (args.camera_front_board_result and args.polarity_camera_cues):
+        parser.error('Full-network camera-front training requires the board result and camera cues')
+    fresh = args.fresh_heading_baseline is not None
+    if args.fresh_heading_targets and not fresh:
+        parser.error('--fresh-heading-targets requires --fresh-heading-baseline')
+    if fresh and (args.backbone != 'yolox_tiny' or not args.camera_front_board_result or
+                  not (args.backbone_weights or args.resume) or args.polarity_targets or
+                  args.heading_evidence or args.center_view_manifest):
+        parser.error('Fresh heading training requires the board probe and YOLOX encoder weights or a matching resume')
+    if args.camera_front_board_result and not fresh and (not args.polarity_targets or
+                                         (args.polarity_camera_cues and not args.camera_front_full_network)):
+        parser.error('The camera-front branch requires polarity targets and uses branch-only supervision')
     if args.camera_heading_teacher and not args.heading_finetune:
         parser.error('Camera heading distillation requires heading fine-tuning')
     if args.heading_finetune and (not args.heading_evidence or args.backbone != 'yolox_tiny' or args.late_bev):
         parser.error('Heading fine-tuning requires YOLOX Tiny and heading evidence')
     if args.heading_evidence and not (args.init_checkpoint or args.resume):
         parser.error('Heading-only training requires trained initialization or a matching resume')
-    if args.annotation_revision and not (args.init_checkpoint or args.resume):
+    if args.annotation_revision and not (args.init_checkpoint or args.resume or fresh):
         parser.error('An annotation revision requires a trained initialization or resume')
+    if args.resume_repartition and not (args.resume and args.camera_front_full_network):
+        parser.error('--resume-repartition requires --resume and --camera-front-full-network')
     if args.resume is not None:
         if args.resume.resolve() != (args.out / 'last.pt').resolve():
             parser.error('--resume must point to last.pt under --out')
     elif args.out.exists():
         parser.error(f'Choose a new output directory: {args.out}')
     return args
+
+
+def resume_schedule_matches(saved, requested, *, repartition=False):
+    if saved == requested:
+        return True
+    if not repartition or saved['world_size'] == requested['world_size']:
+        return False
+    saved_batch = saved['world_size'] * saved['batch_size']
+    return (saved_batch == requested['world_size'] * requested['batch_size'] and
+            dict(saved, world_size=requested['world_size'], batch_size=requested['batch_size']) == requested)
 
 
 def build_datasets(args, cfg):
@@ -173,7 +209,7 @@ def configure_tensor_sharing(_worker=None):
 
 def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, training, epoch, primary,
                   history, train_seconds=None, facing_by_token=None, center_views=None, heading_data=None,
-                  camera_teacher=None, polarity_data=None, polarity_camera=None):
+                  camera_teacher=None, polarity_data=None, polarity_camera=None, car_heading_scale=1.):
     started = monotonic()
     model.train(training)
     if polarity_data:
@@ -189,6 +225,12 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
         component_names = ('polarity_visual', 'polarity_guard', 'polarity_other', 'polarity_detector_anchor')
         if polarity_camera:
             component_names += ('polarity_camera',)
+    if polarity_data and args.camera_front_full_network:
+        component_names += ('polarity_detection',)
+        detection_cfg = replace(cfg, heading_loss_weight=0.)
+    fresh = args.fresh_heading_baseline is not None
+    distributed_batch = training and dist.is_initialized() and (fresh or bool(polarity_data and args.camera_front_full_network))
+    gt_headings = torch.zeros((2, 4), device=device, dtype=torch.long) if fresh and not training else None
     if camera_teacher:
         component_names += ('camera_teacher',)
     totals = torch.zeros(4 + len(component_names), device=device, dtype=torch.float64)
@@ -232,10 +274,19 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
                 with torch.no_grad():
                     seed_outputs = reference(images)
                 outputs = wrapped(images)
-            loss, parts = polarity_loss(outputs, seed_outputs, boxes, tokens, manifest, cfg)
+            loss, parts = polarity_loss(outputs, seed_outputs, boxes, tokens, manifest, cfg,
+                                        full_network=args.camera_front_full_network,
+                                        distributed_batch=distributed_batch)
+            if args.camera_front_full_network:
+                targets = make_targets(boxes, cfg, device, return_class_ids=True)
+                detection, _ = near24_loss(outputs, targets, detection_cfg, distributed_batch=distributed_batch)
+                loss = loss + .5 * detection
+                parts['polarity_detection'] = detection.detach()
             if polarity_camera:
                 head, features, views = polarity_camera
-                camera = camera_polarity_loss(features.pop(), head, tokens, views)
+                projection = model.head.camera_heading_projection if args.camera_front_full_network else None
+                camera = camera_polarity_loss(features.pop(), head, tokens, views, projection,
+                                              distributed_batch=distributed_batch)
                 loss = loss + .75 * camera
                 parts['polarity_camera'] = camera.detach()
         else:
@@ -251,7 +302,8 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
                                           args.heavy_objectness_multiplier if training else 1.,
                                           args.verified_facing_weight if training else 0.,
                                           verified_axis=args.late_bev and training,
-                                          verified_ungated=args.heading_finetune and training)
+                                          verified_ungated=args.heading_finetune and training,
+                                          distributed_batch=distributed_batch, car_heading_scale=car_heading_scale)
                 if camera_teacher:
                     distillation = camera_teacher_loss(outputs, boxes, tokens, camera_teacher, cfg, rotation)
                     loss = loss + .5 * distillation
@@ -267,6 +319,8 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
             scaler.update()
             totals[2 + int(scaler.get_scale() < scale)] += 1
         else:
+            if gt_headings is not None:
+                gt_headings += gt_center_heading_counts(outputs, targets, cfg)
             decoded = decode_near24(tuple(t.cpu() for t in outputs), cfg)
             predictions.extend((token, boxes.numpy()) for token, boxes in zip(tokens, decoded))
         count = len(images)
@@ -300,9 +354,18 @@ def epoch_batches(model, wrapped, loader, cfg, optimizer, scaler, device, args, 
     loss_sum, frames, steps, skipped, *components = totals.cpu().tolist()
     averages = {name: value / max(frames, 1) for name, value in zip(component_names, components)}
     elapsed = monotonic() - started
-    return dict(seconds=elapsed, frames_per_second=frames/max(elapsed, 1.e-6),
+    stats = dict(seconds=elapsed, frames_per_second=frames/max(elapsed, 1.e-6),
                 loss=loss_sum / max(frames, 1), frames=int(frames), steps=int(steps),
-                skipped_amp_steps=int(skipped), components=averages), predictions
+                skipped_amp_steps=int(skipped), components=averages)
+    if gt_headings is not None:
+        if dist.is_initialized():
+            dist.all_reduce(gt_headings)
+        fields = ('labels', 'correct_polarity', 'axis_within_30', 'heading_within_30')
+        stats['car_heading_at_gt_centers'] = {
+            name: dict(zip(fields, counts))
+            for name, counts in zip(('forward', 'backward'), gt_headings.cpu().tolist())
+        }
+    return stats, predictions
 
 
 def train(args, rank, world, local, device):
@@ -361,12 +424,28 @@ def train(args, rank, world, local, device):
         provenance['near24_revision_sha256'] = sha256(args.annotation_revision)
         if resumed is not None:
             cfg = replace(cfg, size_reference=tuple(resumed['config']['size_reference'])).validate()
-        else:
+        elif warm is not None:
             cfg = revised_config(cfg, warm, provenance, revision)
         facing_by_token = annotation_weights(dataset_train)
     polarity_data = None
     polarity_baseline = None
     polarity_views = None
+    revised_frames = len(facing_by_token) if facing_by_token is not None else 0
+    fresh = args.fresh_heading_baseline is not None
+    car_heading_scale = 1.
+    facing_audit = None
+    if fresh:
+        polarity_baseline = json.loads(args.fresh_heading_baseline.read_text())
+        if polarity_baseline['val_annotations_sha256'] != provenance['val_annotations_sha256']:
+            raise ValueError('Fresh heading validation must use the pinned split')
+        reference_sha = polarity_baseline['checkpoint_sha256']
+        schedule['fresh_heading_baseline_sha256'] = sha256(args.fresh_heading_baseline)
+        if args.fresh_heading_targets:
+            verified = load_polarity_targets(args.fresh_heading_targets, dataset_train, provenance,
+                                             reference_sha, normalize=False)
+            facing_by_token, car_heading_scale, facing_audit = balanced_facing_weights(
+                dataset_train, verified, facing_by_token or {})
+            schedule['fresh_heading_targets_sha256'] = sha256(args.fresh_heading_targets)
     if args.polarity_targets:
         reference_sha = sha256(args.polarity_reference)
         reference, ref_state = load_checkpoint(args.polarity_reference, args.canonical_calibration)
@@ -388,10 +467,20 @@ def train(args, rank, world, local, device):
         schedule.update(polarity_reference_sha256=reference_sha,
                         polarity_targets_sha256=sha256(args.polarity_targets),
                         polarity_baseline_sha256=sha256(args.polarity_baseline))
+    camera_front = args.camera_front_board_result is not None
+    architecture = CAMERA_FRONT_ARCHITECTURE if camera_front else ARCHITECTURE
+    if camera_front:
+        schedule['camera_front_board_probe'] = validate_camera_front_board_probe(
+            args.camera_front_board_result, reference_sha)
+        if args.camera_front_full_network:
+            schedule['camera_front_full_network'] = True
+    repartitioned = False
     if resumed is not None:
-        if (resumed['architecture'] != ARCHITECTURE or resumed['config'] != asdict(cfg) or
-                resumed['provenance'] != provenance or resumed['schedule'] != schedule):
+        if (resumed['architecture'] != architecture or resumed['config'] != asdict(cfg) or
+                resumed['provenance'] != provenance or
+                not resume_schedule_matches(resumed['schedule'], schedule, repartition=args.resume_repartition)):
             raise ValueError('Resume requires the same model, data, calibration, and training schedule')
+        repartitioned = resumed['schedule'] != schedule
         initialization = resumed['initialization']
     elif warm is not None:
         model_config = asdict(cfg)
@@ -414,6 +503,8 @@ def train(args, rank, world, local, device):
     model = Near24Network(cfg, args.canonical_calibration, args.backbone_weights,
                           train_rotations=bool(args.rotation_probability)).to(device)
     if resumed is not None:
+        if camera_front:
+            model.head.enable_camera_heading_probe(args.seed, zero_new=True)
         model.load_state_dict(resumed['model'], strict=True)
     elif warm is not None:
         model.load_state_dict(warm['model'], strict=True)
@@ -428,7 +519,13 @@ def train(args, rank, world, local, device):
         bev_layers = (model.head.fuse4, model.head.fuse2, model.head.shared)
         for layer in (*camera_layers, *bev_layers):
             layer.requires_grad_(True)
-    if polarity_data:
+    if camera_front:
+        if resumed is None:
+            model.head.enable_camera_heading_probe(args.seed, zero_new=True)
+        if not (args.camera_front_full_network or fresh):
+            verify_camera_front_frozen(model, reference)
+            branch_groups = freeze_for_camera_front(model)
+    elif polarity_data:
         model.requires_grad_(False)
         encoder = model.image_encoder
         camera_layers = (encoder.adapter, encoder.network.C3_p3, encoder.network.reduce_conv1)
@@ -444,7 +541,17 @@ def train(args, rank, world, local, device):
     if heading_data:
         groups = [dict(params=[parameter for parameter in model.parameters() if parameter.requires_grad],
                        lr=args.lr)]
-    if args.heading_finetune or polarity_data:
+    if args.camera_front_full_network:
+        front_modules = (model.head.camera_heading_projection, model.head.predict['front'])
+        front_ids = {id(p) for layer in front_modules for p in layer.parameters()}
+        groups = [
+            dict(params=model.image_encoder.parameters(), lr=args.lr * args.encoder_lr_mult),
+            dict(params=[p for p in model.head.parameters() if id(p) not in front_ids], lr=args.lr * .35),
+            dict(params=[p for layer in front_modules for p in layer.parameters()], lr=args.lr),
+        ]
+    elif camera_front and not fresh:
+        groups = branch_groups
+    elif args.heading_finetune or polarity_data:
         groups = [
             dict(params=[p for layer in camera_layers for p in layer.parameters()],
                  lr=args.lr * args.encoder_lr_mult),
@@ -454,8 +561,9 @@ def train(args, rank, world, local, device):
     polarity_camera = None
     camera_head = None
     if polarity_views:
+        cue_channels = model.head.camera_heading_projection.out_channels if args.camera_front_full_network else cfg.feature_channels
         camera_head = torch.nn.Sequential(
-            torch.nn.Linear(5 * cfg.feature_channels, 64), torch.nn.ReLU(), torch.nn.Linear(64, 2)
+            torch.nn.Linear(5 * cue_channels, 64), torch.nn.ReLU(), torch.nn.Linear(64, 2)
         ).to(device)
         features = []
 
@@ -481,7 +589,9 @@ def train(args, rank, world, local, device):
         first, best, history = resumed['epoch'] + 1, tuple(resumed['best']), resumed['history']
         del resumed
     sampler_class = DiverseNear24Sampler if args.diverse_heavy_sampling else TrackBalancedSampler
-    if heading_data:
+    if fresh:
+        sampler = DistributedSampler(dataset_train, num_replicas=world, rank=rank, seed=args.seed)
+    elif heading_data:
         sampler = HeadingViewSampler(dataset_train, heading_data[0], args.seed, rank, world)
     else:
         sampler = sampler_class(dataset_train, seed=args.seed, rank=rank, world_size=world)
@@ -494,6 +604,8 @@ def train(args, rank, world, local, device):
         rng = np.random.default_rng(args.seed)
         context = rng.choice(background, min(len(background), len(foreground) // 2), replace=False)
         train_data = Subset(dataset_train, foreground + context.tolist())
+        if repartitioned and len(train_data) % (world * args.batch_size):
+            raise ValueError('Repartitioning requires complete global batches in the polarity training subset')
         sampler = DistributedSampler(train_data, num_replicas=world, rank=rank, seed=args.seed)
         if primary:
             print(f'Polarity retraining on {len(foreground)} visual-target frames and {len(context)} context frames',
@@ -505,7 +617,7 @@ def train(args, rank, world, local, device):
         options['prefetch_factor'] = 1
     train_loader = DataLoader(train_data, sampler=sampler, generator=train_generator, **options)
     val_loader = DataLoader(dataset_val, sampler=ExactEvalSampler(dataset_val, rank, world), **options)
-    base = dict(architecture=ARCHITECTURE, classes=CLASSES, config=asdict(cfg),
+    base = dict(architecture=architecture, classes=CLASSES, config=asdict(cfg),
                 provenance=provenance, initialization=initialization, schedule=schedule,
                 partial_smoke_only=partial)
     if primary and not args.resume:
@@ -514,15 +626,21 @@ def train(args, rank, world, local, device):
             source = getattr(args, label + '_calibration')
             (args.out / f'{label}_calibration.json').write_bytes(source.read_bytes())
         (args.out / 'recipe.json').write_text(json.dumps(base, indent=2) + '\n')
+        if facing_audit:
+            (args.out / 'heading_weight_audit.json').write_text(json.dumps(facing_audit, indent=2) + '\n')
         boundary = footprint_boundary(dataset_val)
         (args.out / 'val_footprint_boundary.json').write_text(json.dumps(boundary, indent=2) + '\n')
     if primary:
         training_keys = {key for frame in track_keys(dataset_train) for key in frame if key is not None}
         validation_keys = track_keys(dataset_val)
+        if repartitioned:
+            print(f'Resuming at epoch {first} on {world} ranks with global batch {world * args.batch_size}', flush=True)
         print(f'{cfg.backbone}, {cfg.bev_height}x{cfg.bev_width}, ±24 m, ranks={world}, '
               f'batch/rank={args.batch_size}, TRAIN={len(dataset_train)}, VAL={len(dataset_val)}', flush=True)
         if revision:
-            print(f'Verified TRAIN revision: {len(facing_by_token)} frames with facing weights', flush=True)
+            print(f'Verified TRAIN revision: {revised_frames} frames with facing weights', flush=True)
+        if facing_audit:
+            print(f'Balanced TRAIN car headings by range and view: {json.dumps(facing_audit)}', flush=True)
         if center_views:
             print(f'Center views: {sum(map(len, center_views.values()))} eligible boxes '
                   f'at probability {args.center_view_probability:.2f}', flush=True)
@@ -539,7 +657,7 @@ def train(args, rank, world, local, device):
                                        device, args, True, epoch, primary, history,
                                        facing_by_token=facing_by_token, center_views=center_views,
                                        heading_data=heading_data, camera_teacher=camera_teacher, polarity_data=polarity_data,
-                                       polarity_camera=polarity_camera)
+                                       polarity_camera=polarity_camera, car_heading_scale=car_heading_scale)
         if train_stats['steps'] == 0:
             raise FloatingPointError('No optimizer updates this epoch')
         val_stats, records = epoch_batches(model, wrapped, val_loader, cfg, optimizer, scaler,
@@ -574,15 +692,24 @@ def train(args, rank, world, local, device):
                 report['oblique_unseen_close_side_heading'] = heading_view_report(
                     predictions, truth, oblique_unseen)
         key = focused_selection(report) if heading_data else selection_key(report)
-        if polarity_data:
+        if fresh:
+            report['car_heading_at_gt_centers'] = val_stats['car_heading_at_gt_centers']
+        if polarity_data or fresh:
             report['close_side_heading'] = heading_view_report(predictions, truth)
             direction = report['center24']['car_longitudinal_heading']
-            key = (direction['backward']['polarity_accuracy'] or 0., key[0])
+            if polarity_data:
+                key = (direction['backward']['polarity_accuracy'] or 0., key[0])
             report['polarity_acceptance'] = polarity_trial_gates(report, polarity_baseline)
+            if args.camera_front_full_network or fresh:
+                # The pinned baseline has zero backward headings within 30 degrees.
+                recall = direction['backward']['heading_recall_within_30'] or 0.
+                report['polarity_acceptance']['backward_heading_recall_within_30_at_least_3_percent'] = recall >= .03
         row = dict(epoch=epoch, train=train_stats, validation=val_stats, selection=key, metrics=report)
         history.append(row)
+        if camera_front and not (args.camera_front_full_network or fresh):
+            verify_camera_front_frozen(model, reference)
         state = dict(base, epoch=epoch, model=model.state_dict(), validation=report)
-        eligible = not polarity_data or all(report['polarity_acceptance'].values())
+        eligible = polarity_baseline is None or all(report['polarity_acceptance'].values())
         improved = eligible and key > best
         if improved:
             best = key
@@ -591,6 +718,10 @@ def train(args, rank, world, local, device):
         if camera_head is not None:
             training_state['polarity_camera_head'] = camera_head.state_dict()
         save_checkpoint(args.out / 'last.pt', training_state)
+        if args.resume_repartition and epoch == first:
+            recipe = args.out / 'recipe.json.tmp'
+            recipe.write_text(json.dumps(base, indent=2) + '\n')
+            recipe.replace(args.out / 'recipe.json')
         if improved and not partial:
             save_checkpoint(args.out / 'best_reliable.pt', state)
         temp = args.out / 'history.jsonl.tmp'
@@ -608,7 +739,7 @@ def train(args, rank, world, local, device):
             cars = report['close_side_heading']['car']
             print(f'  Close-side cars | heading within 30° {cars["directed_hits"]}/{cars["gt_count"]} labels | '
                   f'front/back flips {cars["flip_count"]}/{cars["matched_count"]} matches', flush=True)
-        if polarity_data:
+        if polarity_baseline is not None:
             print(f'  Polarity validation    {direction}', flush=True)
             print(f'  Polarity acceptance    {report["polarity_acceptance"]}', flush=True)
         detection = report['center24']['detection']

@@ -1,9 +1,11 @@
 """Sensor-to-BEV detector for the 24 m BASELINK center radius."""
 
 from dataclasses import dataclass, replace
+from functools import partial
 import math
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 from torchvision.models import ResNet18_Weights, resnet18
@@ -17,6 +19,7 @@ from .yolo26 import VARIANTS, build_backbone, sha256
 
 
 ARCHITECTURE = 'raybev_lite_near24_axis_front_v1'
+CAMERA_FRONT_ARCHITECTURE = 'raybev_lite_near24_axis_camera_front_v1'
 BACKBONES = ('yolox_tiny', 'resnet18', 'yolo26s')
 INPUT_NAMES = ('image_F', 'image_R', 'image_SL', 'image_SR')
 OUTPUT_CHANNELS = dict(cls=6, off=2, z=1, dim=3, axis=2, qual=1, front=2, obj=1)
@@ -209,7 +212,7 @@ class Near24Head(nn.Module):
         return self(*lift(features, camera_body_views=True))
 
     @torch.no_grad()
-    def enable_camera_heading_probe(self, seed):
+    def enable_camera_heading_probe(self, seed, *, zero_new=False):
         """Enable an untrained fixed-shape path for compiler and board tests."""
         original = self.predict['front']
         channels_per_view = 4
@@ -221,7 +224,11 @@ class Near24Head(nn.Module):
         front.bias.copy_(original.bias)
         # With nonzero probe weights the compiler must keep the new path.
         generator = torch.Generator(device=front.weight.device).manual_seed(seed)
-        front.weight[:, original.in_channels:].normal_(std=.08, generator=generator)
+        extra = front.weight[:, original.in_channels:]
+        if zero_new:
+            extra.zero_()
+        else:
+            extra.normal_(std=.08, generator=generator)
         self.predict['front'] = front
 
 
@@ -282,7 +289,7 @@ def assemble_outputs(outputs):
     return cls, torch.cat((offset, z, size, axis), 1), quality, front, obj
 
 
-def _balanced_vehicle_ranking(logits, classes, denominator):
+def _balanced_vehicle_ranking(logits, classes, denominator, *, distributed_batch=False):
     vehicles = classes.new_tensor((0, 3, 4, 5))
     eligible = (classes[:, None] == vehicles).any(1)
     classes, logits = classes[eligible], logits[eligible]
@@ -290,17 +297,25 @@ def _balanced_vehicle_ranking(logits, classes, denominator):
     gaps = F.softplus(.5 + rivals - logits.gather(1, classes[:, None])[:, 0])
     masks = torch.stack(((classes == 0) | (classes == 4), classes == 3, classes == 5))
     counts = masks.sum(1)
+    if distributed_batch:
+        dist.all_reduce(counts)
     group_means = (masks * gaps).sum(1) / counts.clamp_min(1)
-    return group_means.sum() / (counts > 0).sum().clamp_min(1) * len(classes) / denominator
+    # The fixed TRAIN denominator accounts for the local batch size. DDP
+    # averages these contributions to obtain the loss over the full batch.
+    return group_means.sum() / (counts > 0).sum().clamp_min(1) * counts.sum() / denominator
 
 
 def near24_loss(outputs, targets, cfg, facing_margin_weight=0., heavy_objectness_multiplier=1.,
-                verified_facing_weight=0., verified_axis=False, verified_ungated=False):
+                verified_facing_weight=0., verified_axis=False, verified_ungated=False, *,
+                distributed_batch=False, car_heading_scale=1.):
+    vehicle_ranking = _balanced_vehicle_ranking
+    if distributed_batch:
+        vehicle_ranking = partial(vehicle_ranking, distributed_batch=True)
     return detection_loss(assemble_outputs(outputs), targets, cfg=cfg, xy_loss_beta_m=.10,
-                          vehicle_rank_loss=_balanced_vehicle_ranking, facing_margin_weight=facing_margin_weight,
+                          vehicle_rank_loss=vehicle_ranking, facing_margin_weight=facing_margin_weight,
                           heavy_objectness_multiplier=heavy_objectness_multiplier,
                           verified_facing_weight=verified_facing_weight, verified_axis=verified_axis,
-                          verified_ungated=verified_ungated)
+                          verified_ungated=verified_ungated, car_heading_scale=car_heading_scale)
 
 
 def decode_near24(outputs, cfg, score_floor=.01):
@@ -310,12 +325,14 @@ def decode_near24(outputs, cfg, score_floor=.01):
 
 def load_checkpoint(path, calibration, allow_smoke=False):
     state = torch.load(path, map_location='cpu', weights_only=True)
-    if state.get('architecture') != ARCHITECTURE or tuple(state.get('classes', ())) != CLASSES:
+    if state.get('architecture') not in (ARCHITECTURE, CAMERA_FRONT_ARCHITECTURE) or tuple(state.get('classes', ())) != CLASSES:
         raise ValueError('Expected a versioned near24 checkpoint with the six-class taxonomy')
     if state['partial_smoke_only'] and not allow_smoke:
         raise ValueError('A smoke checkpoint needs explicit opt-in and cannot qualify a deployment')
     if sha256(calibration) != state['provenance']['canonical_calibration_sha256']:
         raise ValueError('Canonical calibration differs from the checkpoint')
     model = Near24Network(Near24Config(**state['config']), calibration)
+    if state['architecture'] == CAMERA_FRONT_ARCHITECTURE:
+        model.head.enable_camera_heading_probe(0, zero_new=True)
     model.load_state_dict(state['model'], strict=True)
     return model.eval(), state

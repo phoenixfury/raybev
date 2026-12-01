@@ -3,3 +3,5 @@ __pycache__
 work_dirs
 # Keep compact heading caches in Git; exclude bulky raw ROSA audit outputs.
 /teacher/*_rosa_inference/
+release_bundles
+datasets

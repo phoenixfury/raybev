@@ -74,12 +74,15 @@ def show(folder, watch, arms=('candidate', 'control')):
                     x['train']['seconds'] + x['validation']['seconds'] for x in rows[max(0,epoch-3):epoch]
                 ) / min(3, epoch)
                 false_positives = car['prediction_count'] - car['matched_count']
+                p90 = car['center_p90_m']
+                center_error = '—' if p90 is None else f'{100 * p90:.1f} cm'
+                rates = [car['recall_at_0_5m'], car['precision_at_0_5m']]
+                recall_precision = '/'.join('—' if value is None else f'{value:.1%}' for value in rates)
                 prefix = f'{arm} epoch {epoch}/{epochs}'
                 print(f'{prefix} | close-side heading ≤30° {side["directed_hits"]}/{side["gt_count"]} '
-                      f'| flips {flips:.1%} | car recall/precision '
-                      f'{car["recall_at_0_5m"]:.1%}/{car["precision_at_0_5m"]:.1%} '
+                      f'| flips {flips:.1%} | car recall/precision {recall_precision} '
                       f'| car false positives {false_positives} '
-                      f'| car P90 center {100 * car["center_p90_m"]:.1f} cm', flush=True)
+                      f'| car P90 center {center_error}', flush=True)
                 print(f'  AP @25/50 cm {ap["0.25"]:.1%}/{ap["0.5"]:.1%} '
                       f'| car full poses 20–24 m {ring["joint_tp"]}/{ring["gt_count"]} '
                       f'| epoch {phase_time / 60:.1f} min | arm ETA {remaining / 60:.0f} min', flush=True)
@@ -92,7 +95,24 @@ def show(folder, watch, arms=('candidate', 'control')):
                     counts = ' | '.join(f'{name} {values["correct_polarity"]}/{values["matches"]}'
                                         for name, values in direction.items())
                     print(f'  Car heading polarity among 50 cm matches | {counts}', flush=True)
+                    backward = direction['backward']
+                    print(f'  Backward car heading within 30° {backward["within_30"]}/{backward["labels"]} labels',
+                          flush=True)
+                if 'car_heading_at_gt_centers' in metrics:
+                    print(f'  Train {row["train"]["frames_per_second"]:.1f} frames/s | '
+                          f'car false positives/frame {false_positives / row["validation"]["frames"]:.2f}', flush=True)
+                    oracle = metrics['car_heading_at_gt_centers']
+                    for name, values in oracle.items():
+                        print(f'  Given the labeled center | {name} polarity '
+                              f'{values["correct_polarity"]}/{values["labels"]} | '
+                              f'axis ≤30° {values["axis_within_30"]}/{values["labels"]} | '
+                              f'heading ≤30° {values["heading_within_30"]}/{values["labels"]}', flush=True)
                 if 'polarity_acceptance' in metrics:
+                    car_ap = center['detection']['class_results'].get('car', {}).get('AP_by_distance', {}).get('0.5')
+                    overall_flips = car.get('heading_flip_rate')
+                    if car_ap is not None and overall_flips is not None:
+                        print(f'  Car AP at 50 cm {car_ap:.2%} | overall car heading flips {overall_flips:.2%}',
+                              flush=True)
                     failed = [name for name, passed in metrics['polarity_acceptance'].items() if not passed]
                     status = ', '.join(failed) if failed else 'all checks passed'
                     print(f'  Polarity acceptance | {status}', flush=True)

@@ -334,7 +334,8 @@ def make_targets(batch_boxes, cfg: ModelConfig, device='cpu',return_class_ids=Fa
 
 def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=None, *,
                    xy_loss_beta_m=None, vehicle_rank_loss=None, facing_margin_weight=0.,
-                   heavy_objectness_multiplier=1., verified_facing_weight=0., verified_axis=False, verified_ungated=False):
+                   heavy_objectness_multiplier=1., verified_facing_weight=0., verified_axis=False,
+                   verified_ungated=False, car_heading_scale=1.):
     cfg = ModelConfig() if cfg is None else cfg
     heat_logits, reg_pred = (v.float() for v in output[:2])
     heat_target, reg_target, reg_mask = targets[:3]
@@ -396,6 +397,8 @@ def detection_loss(output, targets, heat_weight=1., regression_weight=2., cfg=No
         heading_weights = object_weights
         if len(targets) >= 6:
             heading_weights = object_weights * targets[5][:,0][reg_mask[:,0]]
+        if car_heading_scale != 1.:
+            heading_weights = heading_weights * (1. + (car_heading_scale - 1.) * (class_ids == 0))
         if cfg.heading_encoding=='axis_direction':
             heading_loss=(facing_vector_loss(heading_logits,truth[:,6:8],cfg)*heading_weights).sum()/count
             if facing_margin_weight or verified_facing_weight:
