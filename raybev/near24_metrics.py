@@ -79,9 +79,10 @@ def _match(predictions, truth, class_aware, threshold=SCORE_THRESHOLD):
     return matches
 
 
-def center_precision_sweep(predictions, truth):
+def center_precision_sweep(predictions, truth, *, max_threshold_percent=50):
     """Count 50 cm matches over score prefixes of the same greedy assignment."""
-    scores = np.arange(1, 51, dtype=np.float32) / 100
+    percentages = range(1, max_threshold_percent + 1)
+    scores = np.asarray(percentages, dtype=np.float32) / 100
     splits = ('center24', '20_to_24m')
     matched = np.zeros((2, len(CLASSES), len(scores)), dtype=np.int64)
     predicted = np.zeros_like(matched)
@@ -104,7 +105,7 @@ def center_precision_sweep(predictions, truth):
             np.add.at(predicted[split], labels[pred_keep], active[pred_keep])
             hits = detections[gt_keep[paired]]
             np.add.at(matched[split], labels[hits], active[hits])
-    return dict(thresholds=[value / 100 for value in range(1, 51)],
+    return dict(thresholds=[value / 100 for value in percentages],
                 splits={split: {name: dict(gt_count=int(support[i, j]),
                                             predicted=predicted[i, j].tolist(),
                                             matched=matched[i, j].tolist())
@@ -188,7 +189,7 @@ def _ap(predictions, truth):
 
 def _car_longitudinal_heading(predictions, truth, matches):
     """Measure ego-forward and ego-backward cars separately after center matching."""
-    rows = {name: dict(labels=0, matches=0, correct_polarity=0, within_30=0)
+    rows = {name: dict(labels=0, matches=0, correct_polarity=0, within_30=0, ranked=[])
             for name in ('forward', 'backward')}
     minimum_alignment = math.cos(math.pi / 4)
     for ps, gs, pairs in zip(predictions, truth, matches):
@@ -202,16 +203,64 @@ def _car_longitudinal_heading(predictions, truth, matches):
                     continue
                 yaw = float(ps[detection, 6])
                 row['matches'] += 1
-                row['correct_polarity'] += int(sign * math.cos(yaw) > 0.)
-                row['within_30'] += int(math.cos(yaw - gs[target, 6]) >= math.cos(math.pi / 6))
+                correct = int(sign * math.cos(yaw) > 0.)
+                within_30 = int(math.cos(yaw - gs[target, 6]) >= math.cos(math.pi / 6))
+                row['correct_polarity'] += correct
+                row['within_30'] += within_30
+                row['ranked'].append((float(ps[detection, 8]), correct, within_30))
     for row in rows.values():
         row['polarity_accuracy'] = (row['correct_polarity'] / row['matches']
                                     if row['matches'] else None)
         row['heading_recall_within_30'] = (row['within_30'] / row['labels'] if row['labels'] else None)
+        ranked = sorted(row.pop('ranked'), key=lambda match: -match[0])
+        row['at_fixed_detection_recall'] = {}
+        for recall in (.25, .50, .75):
+            n = math.ceil(row['labels'] * recall)
+            row['at_fixed_detection_recall'][str(recall)] = (
+                dict(polarity_accuracy=sum(match[1] for match in ranked[:n]) / n,
+                     within_30_accuracy=sum(match[2] for match in ranked[:n]) / n,
+                     matches=n, actual_recall=n / row['labels'])
+                if 0 < n <= len(ranked) else None
+            )
     return rows
 
 
-def evaluate_near24(predictions, truth, keys=None, training_keys=None):
+def _forward_heading_track(predictions, truth, matches, keys, track):
+    groups = {group: dict(correct=0, matches=0, labels=0) for group in ('focus', 'others')}
+    for ps, gs, pairs, frame_keys in zip(predictions, truth, matches, keys):
+        forward = (gs[:, 7] == 0) & (np.cos(gs[:, 6]) >= math.sqrt(.5))
+        group_by_box = ['focus' if key == track else 'others' for key in frame_keys]
+        for g in np.flatnonzero(forward):
+            groups[group_by_box[g]]['labels'] += 1
+        for d, g in pairs.items():
+            if forward[g]:
+                result = groups[group_by_box[g]]
+                result['matches'] += 1
+                result['correct'] += int(math.cos(ps[d, 6]) > 0.)
+    return dict(track=list(track), **groups)
+
+
+def heavy_proposal_recall(predictions, truth):
+    """Objectness-only peak coverage within 50 cm, before classification and NMS."""
+    labels = ('truck', 'bus')
+    classes = np.array([CLASSES.index(name) for name in labels])
+    thresholds = (.05, .10, .20)
+    support = np.zeros(len(labels), dtype=int)
+    hits = np.zeros((len(labels), len(thresholds)), dtype=int)
+    for ps, gs in zip(predictions, truth):
+        targets = gs[np.isin(gs[:, 7], classes)]
+        counts = targets[:, 7, None] == classes
+        support += counts.sum(0)
+        if len(ps) and len(targets):
+            close = np.linalg.norm(targets[:, None, :2] - ps[None, :, :2], axis=2) <= MATCH_METERS
+            for col, threshold in enumerate(thresholds):
+                found = (close & (ps[None, :, 8] >= threshold)).any(1)
+                hits[:, col] += (counts & found[:, None]).sum(0)
+    return {name: dict(gt_count=int(n), hits={str(thr): int(k) for thr, k in zip(thresholds, row)})
+            for name, n, row in zip(labels, support, hits)}
+
+
+def evaluate_near24(predictions, truth, keys=None, training_keys=None, *, forward_heading_track=None):
     """Match once before radius/identity slicing for joint scores and confusion."""
     if len(predictions) != len(truth) or not len(truth):
         raise ValueError('Require paired prediction and GT frames')
@@ -247,6 +296,9 @@ def evaluate_near24(predictions, truth, keys=None, training_keys=None):
     report['center24']['geometry_matched_confusion'] = dict(
         classes=CLASSES, counts_gt_rows_prediction_columns=confusion.tolist())
     report['center24']['car_longitudinal_heading'] = _car_longitudinal_heading(predictions, truth, matches)
+    if forward_heading_track is not None:
+        report['forward_heading_track'] = _forward_heading_track(
+            predictions, truth, matches, keys, tuple(forward_heading_track))
     return report
 
 

@@ -107,6 +107,12 @@ def show(folder, watch, arms=('candidate', 'control')):
                               f'{values["correct_polarity"]}/{values["labels"]} | '
                               f'axis ≤30° {values["axis_within_30"]}/{values["labels"]} | '
                               f'heading ≤30° {values["heading_within_30"]}/{values["labels"]}', flush=True)
+                if 'forward_heading_track' in metrics:
+                    review = metrics['forward_heading_track']
+                    track = '/'.join(review['track'])
+                    print(f'  Forward polarity | track {track} '
+                          f'{review["focus"]["correct"]}/{review["focus"]["matches"]} | '
+                          f'other tracks {review["others"]["correct"]}/{review["others"]["matches"]}', flush=True)
                 if 'polarity_acceptance' in metrics:
                     car_ap = center['detection']['class_results'].get('car', {}).get('AP_by_distance', {}).get('0.5')
                     overall_flips = car.get('heading_flip_rate')

@@ -3,10 +3,61 @@ from collections import defaultdict
 import json
 import math
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
 from .detection import metric_to_cell
+from .near24_fresh_heading import balanced_facing_weights
+from .near24_polarity import load_polarity_targets
+
+
+def corroborated_facing(dataset, annotations, manifest, votes, capture, provenance, reference_sha, extension_tokens):
+    """Gate vehicle facing supervision with calibrated TRAIN crop votes."""
+    verified = load_polarity_targets(manifest, dataset, provenance, reference_sha, normalize=False)
+    tokens = [str(row['token']) for row in dataset.rows]
+    keep = [i for i, token in enumerate(tokens) if token not in extension_tokens]
+    truth = np.concatenate([dataset.boxes[i].numpy() for i in keep])
+    frame = np.repeat(np.arange(len(keep)), [len(dataset.boxes[i]) for i in keep])
+    with np.load(capture, allow_pickle=False) as data:
+        if (str(data['checkpoint_sha256'].item()) != reference_sha
+                or not np.array_equal(truth, data['truth'])
+                or not np.array_equal(frame, data['truth_frame'])):
+            raise ValueError('Camera crop capture must match the reviewed TRAIN labels and reference')
+    with np.load(votes, allow_pickle=False) as data:
+        index, orientation, weight, logits, sign = (
+            data[name] for name in ('index', 'orient', 'weight', 'logits', 'gt_sign'))
+    if (index.ndim != 1 or index.dtype.kind not in 'iu' or np.any((index < 0) | (index >= len(truth)))
+            or sign.shape != index.shape or sign.dtype != np.bool_
+            or any(v.shape != (len(index), 2) or not np.isfinite(v).all()
+                   for v in (orientation, weight, logits))
+            or np.any(weight < 0) or np.any(truth[index, 7] != 0)):
+        raise ValueError('Invalid TRAIN front/rear crop votes')
+    confidence = logits[:, 0] * orientation[:, 0] * np.where(sign, 1., -1.)
+    visible = weight[:, 0] > 0.
+    direct = np.bincount(index, weights=weight[:, 0], minlength=len(truth))
+    signed = np.bincount(index, weights=weight[:, 0] * confidence, minlength=len(truth))
+    conflict = np.bincount(index, weights=visible & (confidence <= -math.log(4.)), minlength=len(truth))
+    supported = (direct >= .25) & (signed >= math.log(4.) * direct) & (conflict == 0)
+    filtered = {}
+    annotation_mask = {}
+    counts = {'forward': 0, 'backward': 0, 'oblique': 0}
+    start = 0
+    for token, boxes, ignored in zip(tokens, dataset.boxes, dataset.ignore_boxes):
+        heavy = np.isin(boxes[:, 7].numpy(), (3, 4, 5))
+        weights = np.array(annotations.get(token, [1.] * len(boxes) + [0.] * len(ignored)))
+        weights[:len(boxes)] *= ~heavy
+        annotation_mask[token] = weights.tolist()
+        if token not in extension_tokens:
+            for index, (confidence, direction) in verified.get(token, {}).items():
+                if supported[start + index] and weights[index] > 0:
+                    filtered.setdefault(token, {})[index] = (confidence, direction)
+                    counts[{1: 'forward', -1: 'backward', 0: 'oblique'}[direction]] += 1
+            start += len(boxes)
+    if not counts['forward'] or not counts['backward']:
+        raise ValueError('Front/rear support requires both longitudinal directions on TRAIN')
+    facing, scale, audit = balanced_facing_weights(dataset, filtered, annotation_mask)
+    return facing, scale, audit, counts
 
 
 def load_camera_teacher(path, dataset, provenance, evidence_sha256):

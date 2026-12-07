@@ -25,6 +25,8 @@ class Camera:
     width: int
     height: int
     model: str
+    projection: str = "opencv_fisheye"
+    xi: float = 0.
 
 
 def load_cameras(path):
@@ -38,8 +40,11 @@ def load_cameras(path):
         if i['width'] <= 0 or i['height'] <= 0:
             raise ValueError(f'Invalid camera image size: {name}')
         projection = i.get('projection_for_validation', 'opencv_fisheye')
-        if projection != 'opencv_fisheye':
-            raise ValueError(f'{name}: expected OpenCV fisheye calibration, got {projection}')
+        if projection not in ('opencv_fisheye', 'pinhole', 'mei'):
+            raise ValueError(f'{name}: unsupported camera projection {projection}')
+        xi = float(i.get('xi', 0.))
+        if projection == 'mei' and (not np.isfinite(xi) or xi <= 0.):
+            raise ValueError(f'{name}: invalid MEI mirror parameter')
         K = np.asarray(i['camera_matrix'], np.float64)
         D = np.asarray(i['distortion_coefficients'], np.float64).reshape(-1)
         if (K.shape != (3, 3) or D.shape != (4,) or not np.isfinite(K).all()
@@ -53,15 +58,15 @@ def load_cameras(path):
             raise ValueError(f'Non-rigid camera transform for {name}')
         result.append(Camera(name, K, D,
                              t, int(i['width']), int(i['height']),
-                             i.get('camera_model', 'unspecified')))
+                             i.get('camera_model', 'unspecified'), projection, xi))
     return result
 
 
 def project_fisheye(points_base, camera, theta_max_degrees=105.0):
-    """Project Nx3 BASELINK points using OpenCV fisheye theta polynomial.
+    """Project Nx3 BASELINK points with the camera calibration model.
 
     Returns Nx2 raw-image pixel positions, Nx visibility mask, Nx incidence
-    angle [radians]. Supports rays >90deg from optical axis (true fisheye).
+    angle [radians]. Wide-angle cameras can include rays past 90 degrees.
     """
     pts = np.asarray(points_base, dtype=np.float64).reshape(-1, 3)
     T_cam_base = np.linalg.inv(camera.T_base_cam)
@@ -69,6 +74,23 @@ def project_fisheye(points_base, camera, theta_max_degrees=105.0):
     X, Y, Z = xyz.T
     rho = np.hypot(X, Y)
     theta = np.arctan2(rho, Z)
+    if camera.projection != 'opencv_fisheye':
+        norm = np.linalg.norm(xyz, axis=1)
+        denominator = Z if camera.projection == 'pinhole' else Z + camera.xi * norm
+        safe = denominator > 1.e-8
+        x = np.divide(X, denominator, out=np.zeros_like(X), where=safe)
+        y = np.divide(Y, denominator, out=np.zeros_like(Y), where=safe)
+        if camera.projection == 'mei':
+            k1, k2, p1, p2 = camera.distortion
+            r2 = x*x + y*y
+            scale = 1. + k1*r2 + k2*r2*r2
+            x, y = (x*scale + 2*p1*x*y + p2*(r2 + 2*x*x),
+                    y*scale + p1*(r2 + 2*y*y) + 2*p2*x*y)
+        pixels = (np.stack((x, y, np.ones_like(x)), axis=-1) @ camera.intrinsic.T)[:, :2]
+        u, v = pixels.T
+        valid = safe & (norm > .05) & (theta <= math.radians(theta_max_degrees))
+        valid &= (u >= 0) & (u < camera.width) & (v >= 0) & (v < camera.height)
+        return pixels, valid, theta
     coeffs = list(camera.distortion)
     if len(coeffs) != 4:
         raise ValueError('Expected four OpenCV fisheye distortion coefficients')
@@ -111,12 +133,12 @@ def letterbox_params(src_width: int, src_height: int, dst_width: int, dst_height
     return new_w, new_h, pad_left, pad_top
 
 
-def build_projection_lut(cameras, cfg: ModelConfig):
+def build_projection_lut(cameras, cfg: ModelConfig, *, feature_stride=8):
     """grid [K,N,H,W,2] for grid_sample(..., align_corners=False).
 
     The +0.5 terms are raw pixel centers. The same resize + letterbox
     transform must be applied to the raw images before feeding the model.
-    Then convert resized input pixels to the actual stride-8 CNN lattice.
+    Then convert resized input pixels to the CNN feature lattice.
     """
     h, w = cfg.bev_height, cfg.bev_width
     x = cfg.bev_x_max - (np.arange(h, dtype=np.float64)+.5)*cfg.bev_resolution
@@ -136,9 +158,10 @@ def build_projection_lut(cameras, cfg: ModelConfig):
             prior = np.where(visible, reliability, 0.)
             new_w, new_h, pad_left, pad_top = letterbox_params(
                 cam.width, cam.height, cfg.image_width, cfg.image_height)
+            lattice_offset = (feature_stride - 1) / 2 - cfg.feature_pixel_origin
             grid = np.stack([
-                2*((uv[:, 0]+.5)*(new_w/cam.width)+pad_left+3.5-cfg.feature_pixel_origin)/cfg.image_width-1,
-                2*((uv[:, 1]+.5)*(new_h/cam.height)+pad_top+3.5-cfg.feature_pixel_origin)/cfg.image_height-1,
+                2*((uv[:, 0]+.5)*(new_w/cam.width)+pad_left+lattice_offset)/cfg.image_width-1,
+                2*((uv[:, 1]+.5)*(new_h/cam.height)+pad_top+lattice_offset)/cfg.image_height-1,
             ], axis=-1)
             grid[~visible] = 2.0  # out of bounds for grid_sample
             row_grid.append(grid.reshape(h, w, 2).astype(np.float32))

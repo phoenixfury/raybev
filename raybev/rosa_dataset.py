@@ -158,7 +158,7 @@ def photometric_augment(images):
 class RosaCombinedDataset(Dataset):
     def __init__(self,root,ann_file,box_frame=DEFAULT_BOX_FRAME,calibration=None,z_reference='center',
                  strict_size=True,expected_size=(800,640),cfg=None,augment=False,native_image_sizes=None,
-                 canonical_calibration=None):
+                 canonical_calibration=None, sequence_calibration=None):
         self.root=Path(root).resolve()
         self.annotation_path=self.root/ann_file if not Path(ann_file).is_absolute() else Path(ann_file)
         self.annotation=load_annotations(self.annotation_path)
@@ -174,6 +174,8 @@ class RosaCombinedDataset(Dataset):
         self.strict_size=strict_size;self.expected_size=expected_size
         self.native_image_sizes=native_image_sizes
         self.canonical_maps={}
+        self.sequence_camera_maps={}
+        self.sequence_lidar_transforms={}
         if canonical_calibration is not None:
             from .canonical_warp import build_fisheye_maps
             from .geometry import load_cameras, resized_camera_intrinsics
@@ -190,6 +192,14 @@ class RosaCombinedDataset(Dataset):
                         and np.allclose(src.T_base_cam,dst.T_base_cam,rtol=0,atol=1.e-12)):
                     # Keep the antialiased resize used by the original rig.
                     del self.canonical_maps[src.name]
+        for sequence, (native, target) in (sequence_calibration or {}).items():
+            if canonical_calibration is None:
+                raise ValueError('Sequence calibration requires canonical camera preprocessing')
+            self.sequence_camera_maps[sequence] = (
+                {camera.name: (camera.width, camera.height) for camera in load_cameras(native)},
+                build_fisheye_maps(native, target))
+            if self.box_frame == 'CLIDAR':
+                self.sequence_lidar_transforms[sequence] = read_T_base_clidar(native)
         self.requires_native_images=canonical_calibration is not None
         self.augment=augment
         self.cfg=cfg
@@ -198,8 +208,10 @@ class RosaCombinedDataset(Dataset):
         # Precache compact GT tensors; this also rejects mismatched taxonomies before training.
         self.boxes=[];self.ignore_boxes=[];self.box_source_indices=[]
         for s in self.rows:
-            b,indices=parse_box_annotations(s,self.box_frame,self.T_base_clidar,self.z_reference,return_indices=True)
-            ignored=parse_box_annotations(s,self.box_frame,self.T_base_clidar,self.z_reference,only_ignored=True)
+            transform = self.sequence_lidar_transforms.get(
+                s.get('metainfo', {}).get('sequence_id'), self.T_base_clidar)
+            b,indices=parse_box_annotations(s,self.box_frame,transform,self.z_reference,return_indices=True)
+            ignored=parse_box_annotations(s,self.box_frame,transform,self.z_reference,only_ignored=True)
             if cfg is not None:
                 keep=in_bev_range(b,cfg)
                 self.range_filtered_boxes+=int((~keep).sum())
@@ -214,27 +226,36 @@ class RosaCombinedDataset(Dataset):
     def __getitem__(self,index):
         sample=self.rows[index]
         cam_dict=sample['cam_info']['cam_fisheye']
+        native_sizes, maps = self.sequence_camera_maps.get(
+            sample.get('metainfo', {}).get('sequence_id'), (self.native_image_sizes, self.canonical_maps))
         image_list=[]
+        available=[]
         for cam in CAMERAS:
-            rel=Path(camera_entry(cam_dict,cam)['cam_path'])
+            entry=camera_entry(cam_dict,cam)
+            available.append(entry.get('image_valid', True))
+            if not available[-1]:
+                width,height=self.expected_size
+                image_list.append(torch.zeros((3,height,width),dtype=torch.float32))
+                continue
+            rel=Path(entry['cam_path'])
             if rel.is_absolute() or '..' in rel.parts:raise ValueError(f'Unsafe camera path: {rel}')
             path=self.root/rel
             with Image.open(path) as im:
                 im=im.convert('RGB')
-                if self.requires_native_images and im.size!=tuple(self.native_image_sizes[cam]):
-                    raise ValueError(f'Canonical warp requires native image size {self.native_image_sizes[cam]}: {path}')
-                if self.native_image_sizes is not None and im.size not in (self.expected_size,tuple(self.native_image_sizes[cam])):
+                if self.requires_native_images and im.size!=tuple(native_sizes[cam]):
+                    raise ValueError(f'Canonical warp requires native image size {native_sizes[cam]}: {path}')
+                if native_sizes is not None and im.size not in (self.expected_size,tuple(native_sizes[cam])):
                     raise ValueError(f'Image size differs from calibrated native/network size: {im.size}: {path}')
-                if im.size!=self.expected_size and cam not in self.canonical_maps:
+                if im.size!=self.expected_size and cam not in maps:
                     if self.strict_size and not self.requires_native_images:
                         raise ValueError(f'Expected pre-resized {self.expected_size} image, got {im.size}: {path}')
-                    if self.native_image_sizes is None and (im.width*self.expected_size[1]) != (im.height*self.expected_size[0]):
+                    if native_sizes is None and (im.width*self.expected_size[1]) != (im.height*self.expected_size[0]):
                         raise ValueError(f'Nonmatching aspect ratio of {im.size} for {path}; prepare images first')
                     im=resize_camera_image(im,*self.expected_size)
                 array=np.asarray(im,dtype=np.uint8)
-            if cam in self.canonical_maps:
+            if cam in maps:
                 import cv2
-                map_x,map_y=self.canonical_maps[cam]
+                map_x,map_y=maps[cam]
                 array=cv2.remap(array,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)
             image_list.append(torch.from_numpy(array.copy()).permute(2,0,1).float()/255.)
         images=torch.stack(image_list)
@@ -242,6 +263,8 @@ class RosaCombinedDataset(Dataset):
             # Photometry only: pixel coordinates and the OpenCV LUT stay fixed.
             images=photometric_augment(images)
         images=normalize_imagenet(images[None])[0]
+        if not all(available):
+            images[torch.tensor([not valid for valid in available])]=0.
         boxes=self.boxes[index]
         if len(self.ignore_boxes[index]):
             # Internal -1 sentinel reaches target construction ONLY, never class

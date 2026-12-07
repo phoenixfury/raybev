@@ -1,6 +1,7 @@
 """Training weights and GT-center diagnostics for fresh near24 runs."""
 
 from collections import defaultdict
+import json
 import math
 
 import torch
@@ -83,3 +84,71 @@ def gt_center_heading_counts(outputs, targets, cfg):
     groups = torch.stack((direction[:, 1] >= math.sqrt(.5), direction[:, 1] <= -math.sqrt(.5)))
     flags = torch.stack((torch.ones_like(signed_correct), signed_correct, unsigned_hit, directed_hit))
     return (groups[:, None] & flags[None]).sum(dim=2)
+
+
+def verified_heading_loss(outputs, targets, cfg, *, objects_per_frame=None):
+    """Add a bounded-weight polarity term on verified car centers."""
+    mask = targets[2][:, 0]
+    front = outputs[6].float().movedim(1, -1)[mask]
+    direction = targets[1][:, 6:8].movedim(1, -1)[mask]
+    priority = targets[6][:, 0][mask]
+    if objects_per_frame is None:
+        objects_per_frame = cfg.mean_training_objects
+    return (torch.nn.functional.softplus(-2. * (front * direction).sum(1)) * priority).sum() / (
+        mask.shape[0] * objects_per_frame)
+
+
+def heading_recovery_gates(report, reference):
+    center = report['center24']
+    direction = center['car_longitudinal_heading']
+    forward = direction['forward']['polarity_accuracy'] or 0.
+    backward = direction['backward']['polarity_accuracy'] or 0.
+    car = center['joint']['classes']['car']
+    ap = center['detection']['class_results'].get('car', {}).get('AP_by_distance', {}).get('0.5', 0.)
+    far = report['20_to_24m']['joint']['classes']['car']['joint_tp']
+    return {
+        'forward_gain_at_least_2_points': forward >= reference['forward_accuracy'] + .02,
+        'backward_loss_within_2_points': backward >= reference['backward_accuracy'] - .02,
+        'backward_heading_hits_loss_at_most_5': direction['backward']['within_30'] >= reference['backward_hits'] - 5,
+        'car_ap50_loss_within_1_point': ap >= reference['car_ap50'] - .01,
+        'car_center_p90_within_2_cm': car['center_p90_m'] is not None and car['center_p90_m'] <= reference['car_p90_m'] + .02,
+        'far_full_pose_loss_at_most_5': far >= reference['far_full_poses'] - 5,
+    }
+
+
+def load_mined_heading_weights(path, dataset, provenance, seed_sha, verified, verified_sha, annotation_weights):
+    """Resolve mined TRAIN raw indices and check each against verified evidence."""
+    data = json.loads(path.read_text())
+    if (data['version'] != 'near24_hard_heading_v1' or data['checkpoint_sha256'] != seed_sha or
+            data['train_annotations_sha256'] != provenance['train_annotations_sha256'] or
+            data['verified_sha256'] != verified_sha):
+        raise ValueError('Mined heading targets differ from the seed, TRAIN split, or verified evidence')
+    rows = {str(row['token']): i for i, row in enumerate(dataset.rows)}
+    weights = {}
+    seen = set()
+    mass = 0.
+    for sample in data['targets']:
+        token = sample['token']
+        frame = rows[token]
+        if token not in weights:
+            weights[token] = [0.] * (len(dataset.boxes[frame]) + len(dataset.ignore_boxes[frame]))
+        matched = (dataset.box_source_indices[frame] == sample['raw_index']).nonzero()[0]
+        if len(matched) != 1:
+            raise ValueError(f'Invalid mined source {token}:{sample["raw_index"]}')
+        index = int(matched[0])
+        weight = sample['weight']
+        yaw = float(dataset.boxes[frame][index, 6])
+        key = (token, index)
+        if (verified.get(token, {}).get(index, (0., 0))[1] != 1 or not 0. < weight <= 1. or
+                not abs(sample['yaw'] - yaw) <= 1e-6 or key in seen or
+                not 0. <= sample['axis_deg'] <= 30. or
+                not math.isfinite(sample['margin']) or sample['margin'] > .25):
+            raise ValueError(f'Invalid or repeated mined direction {token}:{sample["raw_index"]}')
+        seen.add(key)
+        label_weights = annotation_weights.get(token)
+        weight *= label_weights[index] if label_weights is not None else 1.
+        weights[token][index] = weight
+        mass += weight
+    if mass <= 0.:
+        raise ValueError('No usable mined TRAIN heading examples')
+    return weights, mass / len(dataset)

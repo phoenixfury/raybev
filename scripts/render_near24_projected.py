@@ -23,10 +23,9 @@ from raybev.config import CLASSES
 from raybev.geometry import load_cameras, project_fisheye
 from raybev.near24 import decode_near24, load_checkpoint
 from raybev.near24_appearance import Near24AppearanceHeading
-from raybev.near24_lift import ReferenceLift
 from raybev.near24_refinement import Near24Refiner, apply_profile
 from raybev.preprocessing import normalize_imagenet, resize_camera_image
-from raybev.rosa_dataset import RosaCombinedDataset, camera_entry, load_annotations
+from raybev.rosa_dataset import RosaCombinedDataset, camera_entry, load_annotations, read_T_base_clidar
 from raybev.yolo26 import sha256
 
 
@@ -57,7 +56,9 @@ def validation_frames(args, model, state, source, canonical):
             raise ValueError(f'{path} differs from checkpoint provenance')
     data = RosaCombinedDataset(args.root, args.val_ann.resolve(), calibration=source,
                                canonical_calibration=canonical, cfg=model.cfg)
-    archives = {name: LidarArchive(path) for name, path in source_archives(args.root, []).items()}
+    sequences = {str(row["metainfo"]["sequence_id"]) for row in data.rows}
+    archives = {name: LidarArchive(path) for name, path in source_archives(args.root, []).items()
+                if name in sequences}
     cameras = load_cameras(source)
     frames = []
     for index, row in enumerate(data.rows):
@@ -84,7 +85,11 @@ def bag_frames(args, model, canonical):
         target = Path(folder) / 'bag_canonical.json'
         target.write_text(json.dumps(document))
         maps = build_fisheye_maps(calibration, target)
-        model.lift = ReferenceLift(model.cfg, target)
+        model.lift = model.new_lift(target)
+    metadata_path = args.root / 'metadata.json'
+    metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
+    transform = (read_T_base_clidar(calibration)
+                 if metadata.get('cloud_coordinate_frame') == 'CLIDAR' else None)
     frames = []
     with (args.root / 'manifest.csv').open(newline='') as stream:
         for row in csv.DictReader(stream):
@@ -92,8 +97,19 @@ def bag_frames(args, model, canonical):
             if any(not path.is_file() or abs(int(row[camera.name.lower() + '_delta_ns'])) > 100_000_000
                    for camera, path in zip(cameras, paths)):
                 continue
-            frames.append(Frame(paths, np.empty((0, 8)), f'{row["token"]}  |  {row["timestamp_ns"]}'))
-    return frames, cameras, maps, None
+            cloud = None
+            if transform is not None and row.get('lidar_pcd'):
+                relative = Path(row['lidar_pcd'])
+                if relative.is_absolute() or '..' in relative.parts:
+                    raise ValueError(f'Unsafe LiDAR path {relative}')
+                path = args.root / relative
+                if path.is_file():
+                    cloud = path
+            timestamp = row['timestamp_ns']
+            token = row.get('token', timestamp)
+            frame_caption = timestamp if token == timestamp else f'{token}  |  {timestamp}'
+            frames.append(Frame(paths, np.empty((0, 8)), frame_caption, cloud))
+    return frames, cameras, maps, transform
 
 
 def validation_poses(annotation, base_from_lidar):
@@ -237,6 +253,7 @@ def main():
     parser.add_argument('--val-ann', type=Path)
     parser.add_argument('--score', type=float, default=.10)
     parser.add_argument('--fps', type=float, required=True)
+    parser.add_argument('--title', help='Recording name displayed above the camera views')
     parser.add_argument('--shard', type=int, default=0)
     parser.add_argument('--shards', type=int, default=1)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
@@ -287,8 +304,8 @@ def main():
                 predictions = predictions[predictions[:, 8] >= args.score]
             if appearance:
                 predictions = appearance.refine(predictions, frame.images, cameras)
-            dataset_label = 'Pinned validation' if args.val_ann else 'November 27 drive'
-            title = f'{dataset_label}  |  Epoch {state["epoch"]} control  |  {index+1}/{len(frames)}  |  {frame.caption}'
+            dataset_label = args.title or ('Pinned validation' if args.val_ann else args.root.name)
+            title = f'{dataset_label}  |  Epoch {state["epoch"]}  |  {index+1}/{len(frames)}  |  {frame.caption}'
             legend = 'Gray: ground truth  |  ' if args.val_ann else ''
             label = 'Refined predictions' if tracker else f'Yellow: predictions >= {args.score:.2f}'
             if appearance:

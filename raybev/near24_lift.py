@@ -26,14 +26,15 @@ def rotate_boxes(boxes, angle):
     return rotated
 
 
-def projection(cfg, calibration, angle=0):
+def projection(cfg, calibration, angle=0, *, feature_stride=8):
     cameras = load_cameras(calibration)
-    if any((camera.width, camera.height) != (cfg.image_width, cfg.image_height) for camera in cameras):
+    if all(camera.projection == "opencv_fisheye" for camera in cameras) and any(
+            (camera.width, camera.height) != (cfg.image_width, cfg.image_height) for camera in cameras):
         raise ValueError('Lift requires the fixed canonical camera image dimensions')
     if angle:
         transform = _clockwise_rotation(angle)
         cameras = [replace(camera, T_base_cam=transform @ camera.T_base_cam) for camera in cameras]
-    grids, priors, _ = build_projection_lut(cameras, cfg)
+    grids, priors, _ = build_projection_lut(cameras, cfg, feature_stride=feature_stride)
     priors = torch.from_numpy(priors)
     denominator = priors.sum((0, 1)).clamp_min(1.e-4)
     heights = priors.new_tensor(cfg.heights)[:, None, None, None]
@@ -47,17 +48,48 @@ def projection(cfg, calibration, angle=0):
     return torch.from_numpy(grids), priors / denominator, geometry
 
 
+def _depth_geometry(lift, cfg, calibration, angle, weights):
+    origins = np.stack([camera.T_base_cam[:3, 3] for camera in load_cameras(calibration)])
+    origins = torch.from_numpy(origins @ _clockwise_rotation(angle)[:3, :3].T).float()
+    x = cfg.bev_x_max - (torch.arange(cfg.bev_height) + .5) * cfg.bev_resolution
+    y = cfg.bev_y_max - (torch.arange(cfg.bev_width) + .5) * cfg.bev_resolution
+    z = weights.new_tensor(cfg.heights)[:, None, None, None]
+    d = ((x[None, :, None] - origins[:, 0, None, None]).square()
+         + (y[None, None, :] - origins[:, 1, None, None]).square()
+         + (z - origins[:, 2, None, None]).square())
+    lift.register_buffer('depth_range', (d.sqrt() / 24.).clamp(max=1.), persistent=False)
+    lift.register_buffer('depth_inverse_prior', weights.clamp_min(1.e-4).reciprocal(), persistent=False)
+
+
+class DepthGate(nn.Conv2d):
+    """Reweight each camera/plane contribution by its learned radial-depth agreement."""
+
+    def __init__(self, channels):
+        super().__init__(channels, 1, 1, bias=False)
+        nn.init.zeros_(self.weight)
+
+    def forward(self, value, expected, inverse_prior):
+        offset = (super().forward(value) * inverse_prior).clamp(-.5, .5)
+        # Difference of squared errors to the neutral and predicted ranges.
+        # Expand it to keep spatial constants out of subtract operations.
+        improvement = (2. * (expected - .5)) * offset - offset.square()
+        gain = 1. + .5 * improvement
+        return value * gain
+
+
 class ReferenceLift(nn.Module):
     """Reference bilinear projection with a common cross-camera/height denominator."""
 
-    def __init__(self, cfg, calibration, angle=0):
+    def __init__(self, cfg, calibration, angle=0, *, feature_stride=8, depth=False):
         super().__init__()
-        grid, weights, geometry = projection(cfg, calibration, angle)
+        grid, weights, geometry = projection(cfg, calibration, angle, feature_stride=feature_stride)
         self.register_buffer('grid', grid, persistent=False)
         self.register_buffer('weights', weights, persistent=False)
         self.register_buffer('geometry', geometry, persistent=False)
+        if depth:
+            _depth_geometry(self, cfg, calibration, angle, weights)
 
-    def forward(self, features, camera_body_views=False):
+    def forward(self, features, camera_body_views=False, depth_gate=None):
         batch = features.shape[0]
         planes = []
         for plane in range(len(self.grid)):
@@ -65,7 +97,11 @@ class ReferenceLift(nn.Module):
             for camera in range(4):
                 grid = self.grid[plane, camera][None].expand(batch, -1, -1, -1)
                 value = F.grid_sample(features[:, camera], grid, align_corners=False)
-                contributions.append(value * self.weights[plane, camera])
+                value = value * self.weights[plane, camera]
+                if depth_gate is not None:
+                    value = depth_gate(value, self.depth_range[plane, camera],
+                                       self.depth_inverse_prior[plane, camera])
+                contributions.append(value)
             if camera_body_views and plane == 1:
                 body_views = tuple(contributions)
             planes.append(_sum_views(contributions))
@@ -80,12 +116,14 @@ def _sum_views(views):
 class PackedLift(nn.Module):
     """SDK 9.1 lowering exercised by RayBEV YOLOX, with one constant Gather per view/plane."""
 
-    def __init__(self, cfg, calibration):
+    def __init__(self, cfg, calibration, *, feature_stride=8, depth=False):
         super().__init__()
-        grid, weights, geometry = projection(cfg, calibration)
+        grid, weights, geometry = projection(cfg, calibration, feature_stride=feature_stride)
         self.cfg = cfg
         self.register_buffer('geometry', geometry, persistent=False)
-        self.feature_h, self.feature_w = cfg.image_height // 8, cfg.image_width // 8
+        if depth:
+            _depth_geometry(self, cfg, calibration, 0, weights)
+        self.feature_h, self.feature_w = cfg.image_height // feature_stride, cfg.image_width // feature_stride
         h, w = cfg.bev_height, cfg.bev_width
         for plane in range(len(cfg.heights)):
             for camera in range(4):
@@ -114,7 +152,7 @@ class PackedLift(nn.Module):
         self.register_buffer('corner_sum', combine, persistent=False)
         self.register_buffer('seed_zero', torch.zeros(4, 4 * channels, 1, 1), persistent=False)
 
-    def forward(self, features, camera_body_views=False):
+    def forward(self, features, camera_body_views=False, depth_gate=None):
         batch = features[0].shape[0]
         channels = self.cfg.feature_channels
         h, w = self.cfg.bev_height, self.cfg.bev_width
@@ -132,7 +170,14 @@ class PackedLift(nn.Module):
                 # full-resolution C128 initializer or broadcasting Mul.
                 seed = getattr(self, f'weights_{key}') + F.conv2d(selected, self.seed_zero)
                 weights = F.conv2d(seed, self.corner_repeat)
-                views.append(F.conv2d(selected * weights, self.corner_sum))
+                value = F.conv2d(selected * weights, self.corner_sum)
+                if depth_gate is not None:
+                    # Index the static arrays once so the exporter keeps the
+                    # existing constant-index sampling layout.
+                    expected = self.depth_range[plane, camera]
+                    inverse_prior = self.depth_inverse_prior[plane, camera]
+                    value = depth_gate(value, expected, inverse_prior)
+                views.append(value)
             if camera_body_views and plane == 1:
                 body_views = tuple(views)
             planes.append(_sum_views(views))

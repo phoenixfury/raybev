@@ -518,12 +518,13 @@ def detection_scores(output,cfg: ModelConfig):
 
 @torch.no_grad()
 def decode_detections(output, cfg: ModelConfig, score_threshold=0.30, topk=300,
-                      apply_nms=True,per_class_topk=None,return_heading_confidence=False):
+                      apply_nms=True,per_class_topk=None,return_heading_confidence=False,return_cells=False):
     """Return [N,9] x,y,z,l,w,h,yaw,class_id,score per frame.
 
     Peak scores use the checkpoint's fusion rule, then class-aware rotated NMS.
     NMS stays on the host (Arm/C7x), outside the TIDL learned graphs.
     Optionally append the facing confidence (including axis strength for unit-vector heads).
+    When requested, also return the aligned flattened BEV cell index per box.
     """
     if not 0 <= score_threshold <= 1 or topk<1:
         raise ValueError('score_threshold must be in [0,1] and topk must be positive')
@@ -539,6 +540,7 @@ def decode_detections(output, cfg: ModelConfig, score_threshold=0.30, topk=300,
         allowed=torch.zeros_like(flat,dtype=torch.bool).scatter_(2,ids,True)
         score=score.masked_fill(~allowed.reshape_as(score),0.)
     results=[]
+    source_cells=[]
     for bi in range(b):
         scores,indices=score[bi].flatten().topk(min(topk,k*h*w))
         selected=(scores >= score_threshold)&(scores>0)
@@ -563,12 +565,19 @@ def decode_detections(output, cfg: ModelConfig, score_threshold=0.30, topk=300,
                 heading_confidence=(2*heading_confidence-1)*axis_strength
             detection=torch.cat((detection,heading_confidence[:,None]),dim=1)
         finite=torch.isfinite(detection).all(dim=1)
-        detection=detection[finite & in_bev_range(detection,cfg)]
+        valid=finite & in_bev_range(detection,cfg)
+        detection=detection[valid]
+        if return_cells:
+            cells=cells[valid]
         if apply_nms and len(detection):
             keep=rotated_bev_nms(detection,cfg.nms_iou_threshold,cfg.max_detections)
             detection=detection[keep]
+            if return_cells:
+                cells=cells[keep]
         results.append(detection[:cfg.max_detections])
-    return results
+        if return_cells:
+            source_cells.append(cells[:cfg.max_detections])
+    return (results,source_cells) if return_cells else results
 
 
 def _corners(box):

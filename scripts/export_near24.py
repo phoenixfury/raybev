@@ -16,7 +16,7 @@ import onnxruntime as ort
 import torch
 
 from raybev.config import CLASSES
-from raybev.near24 import (ARCHITECTURE, CAMERA_FRONT_ARCHITECTURE, BACKBONES, INPUT_NAMES, OUTPUT_CHANNELS, Near24Config,
+from raybev.near24 import (ARCHITECTURE, CAMERA_FRONT_ARCHITECTURE, BACKBONES, LIFT_VARIANTS, INPUT_NAMES, OUTPUT_CHANNELS, Near24Config,
                            Near24Export, Near24Network, canonical_bgr, load_checkpoint)
 from raybev.near24_metrics import track_keys
 from raybev.rosa_dataset import RosaCombinedDataset
@@ -29,11 +29,12 @@ OUTPUT_SEMANTICS = dict(cls='class_logits', off='continuous_bev_cell_offsets', z
                         qual='quality_logit', front='signed_sin_cos_front_vector', obj='objectness_logit')
 
 
-def choose_frames(dataset, keys, count, seed):
+def choose_frames(dataset, keys, count, seed, *, excluded_sequence=None):
     """Prioritize rare classes and distinct tracks, then fill with seeded frames."""
-    if not 1 <= count <= len(dataset):
-        raise ValueError(f'Requested {count} samples from split with {len(dataset)} frames')
-    order = np.random.RandomState(seed).permutation(len(dataset)).tolist()
+    eligible = [i for i, row in enumerate(dataset.rows) if row['metainfo']['sequence_id'] != excluded_sequence]
+    if not 1 <= count <= len(eligible):
+        raise ValueError(f'Requested {count} samples from {len(eligible)} frames on this rig')
+    order = np.random.RandomState(seed).permutation(eligible).tolist()
     classes = [boxes[:, 7].int().tolist() for boxes in dataset.boxes]
     selected = {}
     per_class = max(1, count // (2 * len(CLASSES)))
@@ -56,10 +57,10 @@ def choose_frames(dataset, keys, count, seed):
     return list(selected)
 
 
-def write_feeds(dataset, folder, split, count, parity_count, seed):
+def write_feeds(dataset, folder, split, count, parity_count, seed, *, excluded_sequence=None):
     folder.mkdir()
     keys = track_keys(dataset)
-    indices = choose_frames(dataset, keys, count, seed)
+    indices = choose_frames(dataset, keys, count, seed, excluded_sequence=excluded_sequence)
     samples, parity = [], []
     for position, index in enumerate(indices):
         images, _, token = dataset[index]
@@ -157,8 +158,11 @@ def main():
     model_args.add_argument('--checkpoint', type=Path)
     model_args.add_argument('--probe-backbone', choices=BACKBONES, help='Build exact topology for pretraining compile smoke')
     parser.add_argument('--allow-smoke-checkpoint', action='store_true')
-    parser.add_argument('--probe-camera-heading', action='store_true',
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument('--probe-camera-heading', action='store_true',
                         help='Export an untrained per-camera heading path on the fixed checkpoint')
+    probes.add_argument('--probe-lift-variant', choices=LIFT_VARIANTS[1:],
+                        help='Export an untrained lift variant on the fixed checkpoint')
     parser.add_argument('--backbone-weights', type=Path, help='Optional local weights for a topology probe')
     parser.add_argument('--resolution', type=float, choices=(.20, .25), help='Topology probe only')
     for name in ('root', 'train-ann', 'val-ann', 'source-calibration', 'canonical-calibration', 'output'):
@@ -172,6 +176,8 @@ def main():
         parser.error('Choose a new export directory')
     if args.probe_camera_heading and args.checkpoint is None:
         parser.error('The camera-heading probe requires the trained reference checkpoint')
+    if args.probe_lift_variant and args.checkpoint is None:
+        parser.error('A lift variant probe requires the trained reference checkpoint')
     if not 1 <= args.parity_frames_per_split <= min(args.calibration_frames, args.holdout_frames):
         parser.error('Require FP32 parity feeds from both TRAIN and VAL')
     torch.set_num_threads(2)
@@ -180,6 +186,17 @@ def main():
         if args.backbone_weights or args.resolution:
             parser.error('Checkpoint already supplies model and resolution')
         model, state = load_checkpoint(args.checkpoint, args.canonical_calibration, args.allow_smoke_checkpoint)
+        if args.probe_lift_variant:
+            if model.lift_variant != 'fixed':
+                parser.error('Initialize a lift probe from the fixed-lift checkpoint')
+            model = Near24Network(model.cfg, args.canonical_calibration, lift_variant=args.probe_lift_variant)
+            if state['architecture'] == CAMERA_FRONT_ARCHITECTURE:
+                model.head.enable_camera_heading_probe(args.seed, zero_new=True)
+            model.load_fixed_lift_weights(state['model'])
+            with torch.no_grad():
+                layer = model.depth_gate if model.depth_gate is not None else model.image_encoder.fine_adapter
+                layer.weight.normal_(std=.01)
+            model.eval()
     else:
         model = Near24Network(Near24Config(backbone=args.probe_backbone, bev_resolution=args.resolution or .2),
                               args.canonical_calibration, args.backbone_weights).eval()
@@ -205,10 +222,14 @@ def main():
     )
     if state and any(state['provenance'][name] != digest for name, digest in provenance.items()):
         raise ValueError('Calibration or dataset identity differs from the training checkpoint')
+    # The exported lift is fixed to one rig. Choose calibration images from
+    # that rig even when the checkpoint trained on an alternate lift as well.
+    extension = state.get('schedule', {}).get('training_extension') if state else None
+    alternate_sequence = extension['sequence'] if extension else None
     args.output.mkdir(parents=True)
     pairs = {
         'train': write_feeds(train, args.output / 'calibration', 'train', args.calibration_frames,
-                             args.parity_frames_per_split, args.seed),
+                             args.parity_frames_per_split, args.seed, excluded_sequence=alternate_sequence),
         'val': write_feeds(val, args.output / 'holdout', 'val', args.holdout_frames,
                            args.parity_frames_per_split, args.seed + 1),
     }
@@ -245,6 +266,10 @@ def main():
         data_manifests={name: sha256(args.output / name / 'manifest.json') for name in ('calibration', 'holdout')},
         board_executed=False, detection_accuracy_qualified=False,
     )
+    if model.lift_variant != 'fixed':
+        metadata['lift_variant'] = model.lift_variant
+    if args.probe_lift_variant:
+        metadata.update(trained=False, topology_probe=model.lift_variant)
     if args.probe_camera_heading:
         metadata.update(trained=False, architecture=CAMERA_FRONT_ARCHITECTURE, topology_probe='camera_heading_body_plane_v1',
                         reference_nonfront_fp32_identical=True)

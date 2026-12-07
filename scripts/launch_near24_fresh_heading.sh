@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(realpath "$(dirname "$0")/..")"
 
 case "${1:-control}" in
-    both) arms=(control balanced) ;;
-    control|balanced) arms=("${1:-control}") ;;
-    *) echo "Usage: $0 [both|control|balanced]" >&2; exit 2 ;;
+    both) arms=(control "${HEADING_CANDIDATE:-balanced}") ;;
+    control|balanced|auxiliary) arms=("${1:-control}") ;;
+    *) echo "Usage: $0 [both|control|balanced|auxiliary]" >&2; exit 2 ;;
 esac
 if [[ "${RESUME:-0}" == 1 && ${#arms[@]} != 1 ]]; then
     echo 'Choose control or balanced when resuming' >&2
@@ -21,7 +21,12 @@ fi
 assets="$PWD/work_dirs/near24_polarity_retrain"
 reference="$PWD/work_dirs/near24_camera_teacher/control"
 revision="$PWD/work_dirs/near24_lidar_heading/revised"
-output="$PWD/work_dirs/near24_fresh_heading"
+output="${HEADING_OUTPUT:-$PWD/work_dirs/near24_fresh_heading}"
+recovery="${HEADING_RECOVERY_REFERENCE:-}"
+if [[ "${1:-}" == auxiliary && -z "$recovery" ]]; then
+    echo 'Use scripts/launch_near24_heading_recovery.sh for the auxiliary arm' >&2
+    exit 2
+fi
 weights="$PWD/weights/edgeai_yolox_tiny_encoder_neck.pt"
 if [[ ! -s "$weights" ]]; then
     weights="$PWD/../raybev_yolox/weights/edgeai_yolox_tiny_encoder_neck.pt"
@@ -41,6 +46,10 @@ common=(--fresh-heading-baseline "$assets/baseline.json"
         --camera-front-board-result "$assets/camera_heading_preflight/native_board_result"
         --annotation-revision "$revision/revision.json"
         --feature-jitter-pixels 0 --camera-dropout 0 --progress always)
+if [[ -n "$recovery" ]]; then
+    export INIT_CHECKPOINT="$output/seed/epoch20.pt"
+    common+=(--heading-recovery-reference "$recovery" --encoder-lr-mult .1)
+fi
 if [[ "${DRY_RUN:-0}" != 1 ]]; then
     for arm in "${arms[@]}"; do
         if [[ "$resume" == 1 ]]; then
@@ -66,8 +75,11 @@ for arm in "${arms[@]}"; do
         export RESUME="$OUT/last.pt"
     fi
     extra=()
-    if [[ "$arm" == balanced ]]; then
+    if [[ "$arm" == balanced || "$arm" == auxiliary ]]; then
         extra+=(--fresh-heading-targets "$assets/targets_with_views.json")
+        if [[ -n "${HEADING_MINED_TARGETS:-}" ]]; then
+            extra+=(--mined-heading-targets "$HEADING_MINED_TARGETS")
+        fi
     fi
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         bash scripts/launch_near24.sh "${common[@]}" "${extra[@]}"
